@@ -94,6 +94,12 @@ function seedDemo() {
   return { versao: 1, criado: now.toISOString(), users, vehicles, trips, fuelings, usage, audit: [{ id: uid(), em: now.toISOString(), user_id: 'sistema', acao: 'BASE_DEMO', entidade: 'sistema', entidade_id: '', detalhes: 'Base de demonstração criada com dados fictícios.' }] };
 }
 
+/* Tipo de propriedade do veículo (vehicles.tipo_propriedade). Particular = veículo do funcionário a serviço da Masters:
+   cada viagem vale por si (reembolso de km), sem sequência de hodômetro. Sem valor gravado = empresa. */
+const PROP = { empresa: 'Empresa', particular: 'Particular' };
+const tipoProp = v => v?.tipo_propriedade === 'particular' ? 'particular' : 'empresa';
+const particular = v => tipoProp(v) === 'particular';
+
 /* ───────────── Camada de dados (demo) ───────────── */
 const DB = {
   d: null,
@@ -154,9 +160,26 @@ const DB = {
     return { km: best.km_chegada, fonte: `viagem de ${fd(best.data)} · ${this.user(best.user_id)?.nome || best.usuario_texto || 'importação'}`, trip: best };
   },
   ordered(vid) { return this.d.trips.filter(t => t.vehicle_id === vid).sort((a, b) => (a.data + (a.hora_saida || '') + a.criado_em).localeCompare(b.data + (b.hora_saida || '') + b.criado_em)); },
-  inconsistencies(vid) {
+  inconsistencies(vid) { // só veículos da empresa: no particular, o uso fora do serviço entre viagens é esperado
+    if (particular(this.veh(vid))) return [];
     const out = [], L = this.ordered(vid);
     for (let i = 1; i < L.length; i++) if (L[i].km_saida !== L[i - 1].km_chegada) out.push({ trip: L[i], prev: L[i - 1], diff: L[i].km_saida - L[i - 1].km_chegada });
+    return out;
+  },
+  /* Abastecimento de veículo da empresa com km fora da sequência das viagens (antes/depois do horário dele). Só sinaliza. */
+  fuelInconsistencies(vid) {
+    const out = new Map(); if (particular(this.veh(vid))) return out;
+    const hm = h => String(h || '').slice(0, 5), L = this.ordered(vid).filter(t => t.hora_saida);
+    for (const a of this.d.fuelings) {
+      if (a.vehicle_id !== vid || a.km == null || !a.hora) continue;
+      const em = a.data + hm(a.hora); let min = null, max = null;
+      for (const t of L) {
+        if (t.data + hm(t.hora_saida) <= em) { const fim = t.hora_chegada && hm(t.hora_chegada) >= hm(t.hora_saida) && t.data + hm(t.hora_chegada) <= em; min = fim ? t.km_chegada : t.km_saida; }
+        else { max = t.km_saida; break; }
+      }
+      if (min != null && a.km < min) out.set(a.id, `Abaixo da viagem anterior (${nf(min)} km)`);
+      else if (max != null && a.km > max) out.set(a.id, `Acima da viagem seguinte (${nf(max)} km)`);
+    }
     return out;
   },
 
@@ -182,7 +205,7 @@ const DB = {
     if (this.d.trips.some(x => x.id === t.id)) return 'repetido'; // idempotência: mesmo formulário enviado de novo
     const use = this.myUse(); if (!podeOperar() || !use || use.vehicle_id !== t.vehicle_id) throw Error('Assuma o veículo antes de registrar a viagem.');
     const lk = this.lastKm(t.vehicle_id).km ?? 0;
-    if (t.km_saida < lk) throw Error(`KM de saída (${nf(t.km_saida)}) menor que a última km registrada (${nf(lk)}).`);
+    if (!particular(this.veh(t.vehicle_id)) && t.km_saida < lk) throw Error(`KM de saída (${nf(t.km_saida)}) menor que a última km registrada (${nf(lk)}).`);
     if (t.km_chegada < t.km_saida) throw Error('KM de chegada não pode ser menor que a KM de saída.');
     this.d.trips.push(t); this.audit('NOVA_VIAGEM', 'viagem', t.id, `${this.veh(t.vehicle_id).placa}: ${nf(t.km_saida)} → ${nf(t.km_chegada)} km (${t.origem_destino}).`); this.save(); return 'ok';
   },
@@ -198,8 +221,8 @@ const DB = {
     if (!v.nome.trim() || !npl(v.placa)) throw Error('Informe identificação e placa.');
     if (this.d.vehicles.some(x => x.id !== v.id && npl(x.placa) === npl(v.placa))) throw Error('Já existe um veículo com esta placa.');
     if (v.responsavel && !operador(this.user(v.responsavel))) throw Error('Conta exclusivamente administrativa não pode ser responsável por veículo.');
-    const old = this.veh(v.id);
-    if (old) { Object.assign(old, v); this.audit('EDITAR_VEICULO', 'veiculo', v.id, `${v.nome} (${v.placa}) atualizado.`); }
+    const old = this.veh(v.id), tp = old && tipoProp(old) !== tipoProp(v) ? ` Tipo de propriedade: ${PROP[tipoProp(old)]} → ${PROP[tipoProp(v)]}.` : '';
+    if (old) { Object.assign(old, v); this.audit('EDITAR_VEICULO', 'veiculo', v.id, `${v.nome} (${v.placa}) atualizado.${tp}`); }
     else { this.d.vehicles.push({ ...v, id: uid(), autorizados: v.responsavel ? [v.responsavel] : [], ativo: true }); this.audit('NOVO_VEICULO', 'veiculo', '', `${v.nome} (${v.placa}) cadastrado.`); }
     this.save();
   },
@@ -225,8 +248,8 @@ const DB = {
 };
 
 /* ───────────── Estado e sessão ───────────── */
-const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '' }, importPreview: null, cadTab: 'veiculos' };
-const APP_VERSAO = '20261125-1900';
+const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '', prop: '' }, importPreview: null, cadTab: 'veiculos' };
+const APP_VERSAO = '20261230-1200';
 const isAdmin = () => S.user?.papel === 'admin';
 const podeOperar = () => !!S.user && (S.user.papel !== 'admin' || !!S.user.opera_veiculos); // funcionário ou administrador que também opera (RONAN)
 const operador = u => u && u.ativo !== false && !u.excluido_em && (u.papel !== 'admin' || u.opera_veiculos); // pode ser responsável/autorizado
@@ -366,7 +389,7 @@ function renderShell() {
       <div class="grp">Operação</div>${main.map(navItem).join('')}
       ${isAdmin() ? `<div class="grp">Administração</div>${adm.map(navItem).join('')}` : ''}
       <div class="foot">
-        <div class="ver muted">Versão 20261125-1900</div>
+        <div class="ver muted">Versão 20261230-1200</div>
         <div class="me"><span class="avatar">${esc(S.user.nome.split(' ').map(p => p[0]).slice(0, 2).join(''))}</span><span class="who"><b>${esc(S.user.nome)}</b><span>${isAdmin() ? (podeOperar() ? 'Administrador e operacional' : 'Administrador') : 'Funcionário'} · ${esc(S.user.usuario)}</span></span></div>
         ${window.CLOUD ? `<button class="lnk" id="mypass" title="Alterar minha senha">${ico('key')}<span class="lbl">Alterar minha senha</span></button>` : ''}
         <button class="lnk" id="collapse" title="Recolher menu">${ico('panel')}<span class="lbl">Recolher menu</span></button>
@@ -420,7 +443,9 @@ const afterRender = {};
 window.addEventListener('hashchange', () => S.user && route());
 
 /* ───────────── Componentes ───────────── */
-const vehLabel = v => `${esc(v.nome)} <span class="plate">${esc(v.placa)}</span>`;
+const pillProp = v => `<span class="pill ${particular(v) ? 'p-cyan' : 'p-mute'}">${PROP[tipoProp(v)]}</span>`;
+const vehNome = v => `${esc(v.nome)} <span class="plate">${esc(v.placa)}</span>`;
+const vehLabel = v => `${vehNome(v)}${particular(v) ? ' ' + pillProp(v) : ''}`;
 function statusOf(v) {
   const u = DB.activeUse(v.id);
   if (!v.ativo) return { cls: 'p-mute', txt: 'Inativo', u };
@@ -437,7 +462,7 @@ function vehCard(v, actions = true) {
   }
   return `<article class="veh">
     <div class="row"><div><b>${esc(v.nome)}</b><div class="muted" style="font-size:12px">${esc(v.modelo || '')}</div></div><span class="plate">${esc(v.placa)}</span></div>
-    <div class="row"><span class="pill ${st.cls}">${st.txt}</span><span class="km">${lk.km != null ? nf(lk.km) : '—'}<span class="muted" style="font:500 12px var(--f-body)"> km</span></span></div>
+    <div class="row"><span><span class="pill ${st.cls}">${st.txt}</span>${particular(v) ? ' ' + pillProp(v) : ''}</span><span class="km">${lk.km != null ? nf(lk.km) : '—'}<span class="muted" style="font:500 12px var(--f-body)"> km</span></span></div>
     <dl><dt>Responsável padrão</dt><dd>${esc(resp?.nome || '—')}</dd><dt>Com</dt><dd>${st.u ? esc(DB.user(st.u.user_id)?.nome) + ' · desde ' + fdt(st.u.inicio) : '—'}</dd></dl>
     ${act ? `<div class="bar">${act}</div>` : ''}
   </article>`;
@@ -492,6 +517,7 @@ function cicloVeiculo(v) { // ciclo atual: do último abastecimento válido do v
   return { v, ref, T, km: T.reduce((s, t) => s + (t.km_chegada - t.km_saida), 0), conflitos, cons: consumoVeiculo(v) };
 }
 function consumoVeiculo(v) { // método tanque cheio → tanque cheio: km entre os dois últimos tanques cheios ÷ litros colocados depois do primeiro até o segundo (inclusive)
+  if (particular(v)) return { ok: false, motivo: 'veículo particular: uso e abastecimentos fora do serviço não são registrados' };
   const F = DB.fuelings().filter(a => a.vehicle_id === v.id).sort((a, b) => (a.data + hhmm5(a.hora)).localeCompare(b.data + hhmm5(b.hora)));
   const C = F.map((a, i) => i).filter(i => F[i].tanque_cheio === true && F[i].km != null);
   if (C.length < 2) return { ok: false, motivo: C.length ? 'aguardando o próximo tanque cheio' : 'nenhum tanque cheio com km registrado' };
@@ -512,7 +538,8 @@ function resumoOperacao() { // somente dados registrados (no modo oficial, os do
   const A = DB.fuelings().filter(a => a.data >= ini && a.data <= fim);
   const kmV = new Map(); T.forEach(t => kmV.set(t.vehicle_id, (kmV.get(t.vehicle_id) || 0) + (t.km_chegada - t.km_saida)));
   const km = [...kmV.values()].reduce((s, x) => s + x, 0), top = [...kmV.entries()].sort((a, b) => b[1] - a[1])[0];
-  return { ini, fim, emAndamento, T, A, km, top: top && top[1] > 0 ? { v: DB.veh(top[0]), km: top[1] } : null, totA: A.reduce((s, a) => s + a.total, 0) };
+  const kmPart = [...kmV.entries()].reduce((s, [id, x]) => s + (particular(DB.veh(id)) ? x : 0), 0);
+  return { ini, fim, emAndamento, T, A, km, kmPart, top: top && top[1] > 0 ? { v: DB.veh(top[0]), km: top[1] } : null, totA: A.reduce((s, a) => s + a.total, 0) };
 }
 function rPainel() {
   const V = DB.vehicles(), ini = isoDay(addDays(new Date(), -29)), fim = today(), P = periodStats(ini, fim);
@@ -542,7 +569,7 @@ function rPainel() {
   <section class="card"><header><h2>Frota agora</h2><span class="grow"></span><span class="muted" style="font-size:12px">Última km calculada a partir das viagens de todos os usuários</span></header>
     <div class="fleet">${V.map(v => vehCard(v)).join('') || '<div class="empty">Nenhum veículo autorizado.</div>'}</div></section>
   <section class="card" id="ciclos"><header><h2>Ciclo atual por veículo</h2><span class="grow"></span><span class="muted" style="font-size:12px">desde o último abastecimento de cada veículo</span></header>
-    ${table([{ h: 'Veículo', f: c => vehLabel(c.v) }, { h: 'Último abastecimento', f: c => c.ref ? `${fd(c.ref.data)} ${esc(hhmm(c.ref.hora))}${c.ref.km != null ? ` · <span class="mono">${nf(c.ref.km)} km</span>` : ''}` : '<span class="muted">Sem referência de abastecimento</span>' }, { h: 'Viagens', n: 1, f: c => c.ref ? c.T.length : '—' }, { h: 'Km percorridos', n: 1, f: c => c.ref ? `<span class="mono">${nf(c.km)}</span>` : '—' }, { h: 'Consumo médio', f: c => c.cons.ok ? `<b class="mono">${nf(c.cons.kml, 1)} km/L</b><div class="muted" style="font-size:12px">${nf(c.cons.km)} km ÷ ${nf(c.cons.litros, 2)} L · ${fd(c.cons.de.data)} a ${fd(c.cons.ate.data)}</div>` : `<span class="muted">Dados insuficientes</span><div class="muted" style="font-size:12px">${esc(c.cons.motivo)}</div>` }, { h: 'Conflitos de km', f: c => c.ref && c.conflitos ? `<span class="pill p-warn">${c.conflitos}</span>` : c.ref ? '<span class="pill p-ok">0</span>' : '—' }], C, 'Nenhum veículo.')}
+    ${table([{ h: 'Veículo', f: c => vehLabel(c.v) }, { h: 'Último abastecimento', f: c => c.ref ? `${fd(c.ref.data)} ${esc(hhmm(c.ref.hora))}${c.ref.km != null ? ` · <span class="mono">${nf(c.ref.km)} km</span>` : ''}` : '<span class="muted">Sem referência de abastecimento</span>' }, { h: 'Viagens', n: 1, f: c => c.ref ? c.T.length : '—' }, { h: 'Km percorridos', n: 1, f: c => c.ref ? `<span class="mono">${nf(c.km)}</span>` : '—' }, { h: 'Consumo médio', f: c => c.cons.ok ? `<b class="mono">${nf(c.cons.kml, 1)} km/L</b><div class="muted" style="font-size:12px">${nf(c.cons.km)} km ÷ ${nf(c.cons.litros, 2)} L · ${fd(c.cons.de.data)} a ${fd(c.cons.ate.data)}</div>` : `<span class="muted">Dados insuficientes</span><div class="muted" style="font-size:12px">${esc(c.cons.motivo)}</div>` }, { h: 'Conflitos de km', f: c => particular(c.v) ? '<span class="muted">Não se aplica</span>' : c.ref && c.conflitos ? `<span class="pill p-warn">${c.conflitos}</span>` : c.ref ? '<span class="pill p-ok">0</span>' : '—' }], C, 'Nenhum veículo.')}
     <p class="muted" style="font-size:12px;margin:10px 0 0">Consumo médio (tanque cheio a tanque cheio): km percorridos entre os dois últimos abastecimentos com tanque cheio ÷ litros colocados depois do primeiro até o segundo, incluindo abastecimentos parciais no meio. Abastecimentos antigos sem essa informação não entram no cálculo. O total da frota soma km e litros de todos os veículos (não é média de médias). Conflitos de km aparecem no Registro.</p></section>
   <div class="grid g-dash">
     <section class="card"><header><h2>Quilometragem por dia</h2><span class="grow"></span><span class="muted" style="font-size:12px">${fd(ini)} a ${fd(fim)}</span></header><div class="chart-box"><canvas id="c-km" aria-label="Gráfico de km por dia"></canvas></div></section>
@@ -553,7 +580,7 @@ function rPainel() {
       ${R.emAndamento.length || R.T.length || R.A.length ? `<div class="resumo">
         <div class="ri"><span class="ri-i" style="--tone:var(--electric)">${ico('route')}</span><div><span class="k">Viagens em andamento</span><b class="v">${R.emAndamento.length}</b><span class="s">${R.emAndamento.length ? R.emAndamento.map(x => `${esc(x.v.nome)} · ${esc(DB.user(x.u.user_id)?.nome || '')}`).join('<br>') : 'nenhum veículo assumido agora'}</span></div></div>
         <div class="ri"><span class="ri-i" style="--tone:var(--warn)">${ico('fuel')}</span><div><span class="k">Abastecimentos no mês</span><b class="v">${R.A.length}</b><span class="s">${R.A.length ? nf(R.A.reduce((s, a) => s + Number(a.litros || 0), 0), 1) + ' L' : 'nenhum registrado'}</span></div></div>
-        <div class="ri"><span class="ri-i" style="--tone:var(--cyan)">${ico('gauge')}</span><div><span class="k">Quilometragem no mês</span><b class="v">${nf(R.km)} km</b><span class="s">${R.T.length} viagens válidas, sem repetição</span></div></div>
+        <div class="ri"><span class="ri-i" style="--tone:var(--cyan)">${ico('gauge')}</span><div><span class="k">Quilometragem no mês</span><b class="v">${nf(R.km)} km</b><span class="s">${R.T.length} viagens válidas, sem repetição${R.kmPart ? `<br>${nf(R.kmPart)} km em veículos particulares` : ''}</span></div></div>
         <div class="ri"><span class="ri-i" style="--tone:var(--ok)">${ico('car')}</span><div><span class="k">Veículo mais utilizado</span><b class="v">${R.top ? esc(R.top.v.nome) : '—'}</b><span class="s">${R.top ? `${esc(R.top.v.placa)} · ${nf(R.top.km)} km no mês` : 'sem viagens no mês'}</span></div></div>
       </div>` : '<div class="empty">Nenhuma operação registrada neste mês.</div>'}
       <p class="muted" style="font-size:12px;margin:10px 0 0">Período: ${fd(R.ini)} a ${fd(R.fim)}. "Em andamento" são os veículos assumidos e ainda não liberados.</p></section>
@@ -571,14 +598,14 @@ function rRegistro() {
   if (!podeOperar()) top = `<div class="msg info">${ico('shield')}<span>Esta conta é exclusivamente administrativa: consulta e corrige registros, mas não assume veículos nem registra viagens. Selecione um veículo para ver o histórico.</span></div>`;
   else if (!mine) top = `<section class="card"><header><h2>Assuma um veículo para registrar</h2></header><div class="fleet">${V.filter(autorizadoEm).map(x => vehCard(x)).join('') || '<div class="empty">Nenhum veículo sob sua responsabilidade ou autorização.</div>'}</div></section>`;
   else {
-    const lk = DB.lastKm(vid), fid = uid();
+    const lk = DB.lastKm(vid), fid = uid(), part = particular(v);
     top = `<section class="card"><header><h2>Nova viagem</h2><span class="grow"></span>${vehLabel(v)}</header>
-      <div class="lastkm">${ico('gauge')}<div><div class="muted" style="font-size:12px">Última quilometragem válida do veículo</div><b>${lk.km != null ? nf(lk.km) + ' km' : 'Sem registro'}</b><div class="muted" style="font-size:12px">Fonte: ${esc(lk.fonte)}</div></div></div>
+      <div class="lastkm">${ico('gauge')}<div><div class="muted" style="font-size:12px">${part ? 'Última quilometragem registrada (só referência)' : 'Última quilometragem válida do veículo'}</div><b>${lk.km != null ? nf(lk.km) + ' km' : 'Sem registro'}</b><div class="muted" style="font-size:12px">Fonte: ${esc(lk.fonte)}</div></div></div>
       <form class="f" id="tf" data-fid="${fid}" style="margin-top:14px" novalidate>
         <label class="fld">Data<input id="t-data" type="date" value="${today()}" required></label>
         <label class="fld">Hora de saída<input id="t-hs" type="time" required></label>
         <label class="fld">Hora de chegada<input id="t-hc" type="time"></label>
-        <label class="fld">KM de saída<input id="t-kms" type="number" inputmode="numeric" min="0" value="${lk.km ?? ''}" required><span class="hint muted">Preenchida com a última km. Só aumente se houver uso não registrado.</span></label>
+        <label class="fld">KM de saída<input id="t-kms" type="number" inputmode="numeric" min="0" value="${part ? '' : lk.km ?? ''}" required><span class="hint muted">${part ? 'Veículo particular: digite a km do hodômetro no início desta viagem.' : 'Preenchida com a última km. Só aumente se houver uso não registrado.'}</span></label>
         <label class="fld">KM de chegada<input id="t-kmc" type="number" inputmode="numeric" min="0" required><span class="hint muted" id="t-rod">&nbsp;</span></label>
         <label class="fld w">Origem / Destino<input id="t-od" required placeholder="Ex.: Sede → Obra Residencial"></label>
         <label class="fld">Nome do motorista (legível)<input id="t-mot" value="${esc(S.user.nome)}" required></label>
@@ -600,21 +627,21 @@ function rRegistro() {
     $('#t-hs').value = new Date().toTimeString().slice(0, 5);
     f.onsubmit = async e => {
       e.preventDefault(); const btn = $('#t-save'); if (btn.disabled) return;
-      const g = id => $('#' + id).value.trim(), lk = DB.lastKm(vid).km ?? 0;
+      const g = id => $('#' + id).value.trim(), lk = DB.lastKm(vid).km ?? 0, part = particular(DB.veh(vid));
       const t = { id: f.dataset.fid, vehicle_id: vid, user_id: S.user.id, data: g('t-data'), hora_saida: g('t-hs'), hora_chegada: g('t-hc'), km_saida: Number(g('t-kms')), km_chegada: Number(g('t-kmc')), origem_destino: g('t-od'), motorista: g('t-mot'), finalidade: g('t-fin'), visto: $('#t-visto').checked, usuario_texto: S.user.usuario, obs: g('t-obs'), origem: 'app', criado_em: new Date().toISOString() };
       let err = '';
       if (!t.data || !t.hora_saida) err = 'Informe data e hora de saída.';
       else if (t.data > today()) err = 'A data não pode ser futura.';
       else if (g('t-kms') === '' || g('t-kmc') === '') err = 'Informe KM de saída e KM de chegada.';
-      else if (t.km_saida < lk) err = `KM de saída menor que a última km registrada (${nf(lk)}). Confira o hodômetro.`;
+      else if (!part && t.km_saida < lk) err = `KM de saída menor que a última km registrada (${nf(lk)}). Confira o hodômetro.`;
       else if (t.km_chegada < t.km_saida) err = 'KM de chegada não pode ser menor que a KM de saída.';
       else if (t.km_chegada - t.km_saida > 1500) err = 'Distância acima de 1.500 km em uma viagem. Confira os valores.';
       else if (!t.origem_destino || !t.motorista) err = 'Informe origem/destino e o nome do motorista.';
       else if (!t.visto) err = 'Marque o visto do motorista para confirmar.';
       if (err) { $('#t-err').innerHTML = `<div class="msg err">${ico('alert')}${esc(err)}</div>`; return; }
       const gap = t.km_saida - lk;
-      const go = async () => { btn.disabled = true; try { const r = await DB.addTrip(t); toast(r === 'repetido' ? 'Esta viagem já estava salva. Nada foi duplicado.' : 'Viagem salva. Última km atualizada.'); route(); } catch (x) { btn.disabled = false; $('#t-err').innerHTML = `<div class="msg err">${ico('alert')}${esc(x.message)}</div>`; } };
-      if (gap > 0) dialog(`<div class="dh"><h2>KM de saída acima da última registrada</h2></div><div class="dialog-body"><p>Há <b>${nf(gap)} km</b> sem registro entre a última viagem (${nf(lk)} km) e esta saída (${nf(t.km_saida)} km). A viagem será salva e a diferença ficará marcada como "KM divergente" no Registro.</p></div><div class="dialog-foot"><button class="btn sec" id="c">Corrigir</button><button class="btn" id="o">Salvar assim mesmo</button></div>`, d => { $('#c', d).onclick = closeDlg; $('#o', d).onclick = () => { closeDlg(); go(); }; });
+      const go = async () => { btn.disabled = true; try { const r = await DB.addTrip(t); toast(r === 'repetido' ? 'Esta viagem já estava salva. Nada foi duplicado.' : part ? `Viagem salva: ${nf(t.km_chegada - t.km_saida)} km rodados.` : 'Viagem salva. Última km atualizada.'); route(); } catch (x) { btn.disabled = false; $('#t-err').innerHTML = `<div class="msg err">${ico('alert')}${esc(x.message)}</div>`; } };
+      if (!part && gap > 0) dialog(`<div class="dh"><h2>KM de saída acima da última registrada</h2></div><div class="dialog-body"><p>Há <b>${nf(gap)} km</b> sem registro entre a última viagem (${nf(lk)} km) e esta saída (${nf(t.km_saida)} km). A viagem será salva e a diferença ficará marcada como "KM divergente" no Registro.</p></div><div class="dialog-foot"><button class="btn sec" id="c">Corrigir</button><button class="btn" id="o">Salvar assim mesmo</button></div>`, d => { $('#c', d).onclick = closeDlg; $('#o', d).onclick = () => { closeDlg(); go(); }; });
       else go();
     };
   };
@@ -736,7 +763,7 @@ function rCadastros() {
   return `<section class="card"><header><h2>Veículos</h2><span class="grow"></span>${isAdmin() ? `<button class="btn" id="nv">${ico('plus')}Novo veículo</button>` : '<span class="muted" style="font-size:12px">Somente consulta. Cadastro feito pelo administrador.</span>'}</header>
   ${table([
     { h: 'Veículo', f: v => `<b>${esc(v.nome)}</b><div class="muted" style="font-size:12px">${esc(v.modelo || '')}</div>` }, { h: 'Placa', f: v => `<span class="plate">${esc(v.placa)}</span>` },
-    { h: 'Responsável padrão', f: v => esc(DB.user(v.responsavel)?.nome || '—') }, { h: 'Última km', n: 1, f: v => `<span class="mono">${nf(DB.lastKm(v.id).km)}</span>` },
+    { h: 'Propriedade', f: pillProp }, { h: 'Responsável padrão', f: v => esc(DB.user(v.responsavel)?.nome || '—') }, { h: 'Última km', n: 1, f: v => `<span class="mono">${nf(DB.lastKm(v.id).km)}</span>` },
     { h: 'Troca de óleo', n: 1, f: v => v.km_troca_oleo ? `<span class="mono">${nf(v.km_troca_oleo)}</span>` : '—' }, { h: 'Situação', f: v => { const s = statusOf(v); return `<span class="pill ${s.cls}">${s.txt}</span>`; } },
     ...(isAdmin() ? [{ h: '', f: v => `<span style="display:inline-flex;gap:6px"><button class="btn sm sec" data-edv="${v.id}">Editar</button><button class="btn sm sec danger-t" data-xv="${v.id}">Excluir</button></span>` }] : []),
   ], V)}
@@ -748,6 +775,7 @@ function vehicleDialog(v) {
     <label class="fld">Identificação *<input id="v-nome" value="${esc(v?.nome)}" placeholder="Ex.: Fiat Mobi"></label>
     <label class="fld">Modelo<input id="v-mod" value="${esc(v?.modelo)}"></label>
     <label class="fld">Placa *<input id="v-pl" value="${esc(v?.placa)}" placeholder="ABC1D23"></label>
+    <label class="fld">Tipo de propriedade *<select id="v-prop"><option value="empresa" ${particular(v) ? '' : 'selected'}>Veículo da empresa</option><option value="particular" ${particular(v) ? 'selected' : ''}>Veículo particular</option></select><span class="hint muted">Particular: viagens para reembolso, sem exigir sequência de km.</span></label>
     <label class="fld">KM inicial<input id="v-km" type="number" min="0" value="${v?.km_inicial ?? 0}"></label>
     <label class="fld">KM da próxima troca de óleo<input id="v-oleo" type="number" min="0" value="${v?.km_troca_oleo ?? ''}"></label>
     <label class="fld">Responsável padrão<select id="v-resp"><option value="">Sem responsável</option>${U.map(u => `<option value="${u.id}" ${v?.responsavel === u.id ? 'selected' : ''}>${esc(u.nome)}</option>`).join('')}</select></label>
@@ -755,7 +783,7 @@ function vehicleDialog(v) {
     </div><div id="v-err"></div></div>
     <div class="dialog-foot"><button type="button" class="btn sec" id="c">Cancelar</button><button class="btn">Salvar</button></div></form>`, d => {
     $('#c', d).onclick = closeDlg;
-    $('#vf', d).onsubmit = async e => { e.preventDefault(); try { await DB.saveVehicle({ ...(v || {}), id: v?.id, nome: $('#v-nome').value.trim(), modelo: $('#v-mod').value.trim(), placa: $('#v-pl').value.trim().toUpperCase(), km_inicial: Number($('#v-km').value || 0), km_troca_oleo: $('#v-oleo').value ? Number($('#v-oleo').value) : null, responsavel: $('#v-resp').value || null, ativo: v ? $('#v-at').checked : true }); closeDlg(); toast('Veículo salvo.'); route(); } catch (x) { $('#v-err').innerHTML = `<div class="msg err">${esc(x.message)}</div>`; } };
+    $('#vf', d).onsubmit = async e => { e.preventDefault(); try { await DB.saveVehicle({ ...(v || {}), id: v?.id, nome: $('#v-nome').value.trim(), modelo: $('#v-mod').value.trim(), placa: $('#v-pl').value.trim().toUpperCase(), tipo_propriedade: $('#v-prop').value, km_inicial: Number($('#v-km').value || 0), km_troca_oleo: $('#v-oleo').value ? Number($('#v-oleo').value) : null, responsavel: $('#v-resp').value || null, ativo: v ? $('#v-at').checked : true }); closeDlg(); toast('Veículo salvo.'); route(); } catch (x) { $('#v-err').innerHTML = `<div class="msg err">${esc(x.message)}</div>`; } };
   });
 }
 
@@ -775,7 +803,7 @@ function rAbastecimento() {
     <form class="f" id="af" data-fid="${uid()}" novalidate>
       <label class="fld">Data<input id="a-data" type="date" value="${today()}"></label>
       <label class="fld">Horário<input id="a-hora" type="time"></label>
-      <label class="fld">KM do veículo<input id="a-km" type="number" min="0" inputmode="numeric" value="${lk.km ?? ''}"><span class="hint muted">Sugerida pela última km válida</span></label>
+      <label class="fld">KM do veículo<input id="a-km" type="number" min="0" inputmode="numeric" value="${particular(DB.veh(vid)) ? '' : lk.km ?? ''}"><span class="hint muted">${particular(DB.veh(vid)) ? 'Km do hodômetro no abastecimento' : 'Sugerida pela última km válida'}</span></label>
       <label class="fld">Posto<input id="a-posto" list="postos" placeholder="Selecione ou digite" value="${esc(POSTO_PADRAO)}"><datalist id="postos">${postos.map(p => `<option value="${esc(p)}">`).join('')}</datalist></label>
       <label class="fld">Combustível<select id="a-comb">${['Gasolina', 'Etanol', 'Diesel', 'GNV', 'Outro'].map(c => `<option ${c === (DB.veh(vid).modelo || '').match(/Diesel/i)?.[0] ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       <label class="fld">Houve requisição da Masters?<select id="a-mod">${Object.entries(MODQ).map(([k, l]) => `<option value="${k}" ${k === 'req' ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -791,6 +819,7 @@ function rAbastecimento() {
   }
   const A = DB.fuelings().slice().sort((a, b) => (b.data + b.hora).localeCompare(a.data + a.hora));
   const P = periodStats(isoDay(addDays(new Date(), -29)), today());
+  const inc = new Map(V.flatMap(v => [...DB.fuelInconsistencies(v.id)]));
   afterRender.abastecimento = () => {
     bindEdicao();
     const f = $('#af'); if (!f) return;
@@ -819,16 +848,18 @@ function rAbastecimento() {
   <section class="kpis"><div class="kpi" style="--tone:var(--warn)"><span class="k">Gasto em 30 dias</span><span class="v">${brl0(P.tot)}</span></div><div class="kpi" style="--tone:var(--cyan)"><span class="k">Litros em 30 dias</span><span class="v">${nf(P.lit, 1)}</span></div><div class="kpi" style="--tone:var(--electric)"><span class="k">Preço médio</span><span class="v">${P.lit ? brl(P.tot / P.lit) : '—'}</span><span class="s">por litro</span></div><div class="kpi" style="--tone:var(--graphite)"><span class="k">Abastecimentos</span><span class="v">${P.A.length}</span><span class="s">30 dias</span></div></section>
   <section class="card"><header><h2>Abastecimentos registrados</h2></header>
   ${table([
-    { h: 'Data', f: a => fd(a.data) }, { h: 'Hora', f: a => esc(a.hora) }, { h: 'Veículo', f: a => vehLabel(DB.veh(a.vehicle_id)) }, { h: 'KM', n: 1, f: a => a.km != null ? `<span class="mono">${nf(a.km)}</span>` : '—' },
+    { h: 'Data', f: a => fd(a.data) }, { h: 'Hora', f: a => esc(a.hora) }, { h: 'Veículo', f: a => vehLabel(DB.veh(a.vehicle_id)) }, { h: 'KM', n: 1, f: a => a.km != null ? `<span class="mono">${nf(a.km)}</span>${inc.has(a.id) ? `<div><span class="pill p-warn">KM divergente</span></div><div class="muted" style="font-size:12px">${esc(inc.get(a.id))}</div>` : ''}` : '—' },
     { h: 'Posto', f: a => esc(a.posto) }, { h: 'Combustível', f: a => esc(a.combustivel) }, { h: 'Modalidade', f: a => esc(MOD[a.modalidade] || '') },
     { h: 'Litros', n: 1, f: a => nf(a.litros, 2) }, { h: 'Tanque', f: a => a.tanque_cheio === true ? '<span class="pill p-ok">Cheio</span>' : a.tanque_cheio === false ? '<span class="pill p-mute">Parcial</span>' : '<span class="muted">Não informado</span>' }, { h: 'R$/L', n: 1, f: a => nf(a.preco_litro, 3) }, { h: 'Total', n: 1, f: a => brl(a.total) }, { h: 'Registrado por', f: a => esc(DB.user(a.user_id)?.nome || 'Importação') }
-  ], A.slice(0, 40).map(a => ({ ...a, __sel: 'f:' + a.id })))}
+  ], A.slice(0, 40).map(a => ({ ...a, __flag: inc.has(a.id), __sel: 'f:' + a.id })))}
   <p class="muted" style="font-size:12px;margin:10px 0 0">Proteção contra duplicidade: cada formulário tem um identificador único (clique repetido, recarga ou reenvio não criam um segundo registro) e o sistema recusa abastecimento do mesmo veículo com mesma data, horário e valor.</p></section>`;
 }
 
 /* ───────────── 5. Relatórios ───────────── */
+const noFiltro = v => (!S.rel.vid || v?.id === S.rel.vid) && (!S.rel.prop || tipoProp(v) === S.rel.prop);
+const relVeiculos = () => DB.vehicles().filter(noFiltro);
 function relCiclos() { // um ciclo por veículo: do último abastecimento válido DELE até agora
-  return DB.vehicles().filter(v => !S.rel.vid || v.id === S.rel.vid).map(v => {
+  return relVeiculos().map(v => {
     const c = cicloVeiculo(v); if (!c.ref) return { v, ref: null, T: [], A: [] };
     const marco = c.ref.data + ' ' + hhmm5(c.ref.hora), u = S.rel.uid;
     const T = c.T.filter(t => !u || t.user_id === u).sort((a, b) => (a.data + hhmm5(a.hora_saida)).localeCompare(b.data + hhmm5(b.hora_saida)));
@@ -840,23 +871,29 @@ function relCiclos() { // um ciclo por veículo: do último abastecimento válid
 const relPeriodo = v => { if (!S.rel.ciclo) return { ini: S.rel.ini, fim: S.rel.fim }; const r = DB.fuelings().filter(a => a.vehicle_id === v.id).sort((a, b) => (b.data + hhmm5(b.hora)).localeCompare(a.data + hhmm5(a.hora)))[0]; return { ini: r ? r.data : '', fim: today() }; };
 function relData() {
   if (S.rel.ciclo) { const C = relCiclos(); return { T: C.flatMap(c => c.T), A: C.flatMap(c => c.A), C }; }
-  const { ini, fim, vid, uid: u } = S.rel;
-  const T = DB.trips().filter(t => t.data >= ini && t.data <= fim && (!vid || t.vehicle_id === vid) && (!u || t.user_id === u)).sort((a, b) => (a.data + a.hora_saida).localeCompare(b.data + b.hora_saida));
-  const A = DB.fuelings().filter(a => a.data >= ini && a.data <= fim && (!vid || a.vehicle_id === vid) && (!u || a.user_id === u)).sort((a, b) => (a.data + a.hora).localeCompare(b.data + b.hora));
+  const { ini, fim, uid: u } = S.rel;
+  const T = DB.trips().filter(t => t.data >= ini && t.data <= fim && noFiltro(DB.veh(t.vehicle_id)) && (!u || t.user_id === u)).sort((a, b) => (a.data + a.hora_saida).localeCompare(b.data + b.hora_saida));
+  const A = DB.fuelings().filter(a => a.data >= ini && a.data <= fim && noFiltro(DB.veh(a.vehicle_id)) && (!u || a.user_id === u)).sort((a, b) => (a.data + a.hora).localeCompare(b.data + b.hora));
   return { T, A };
 }
 function rRelatorios() {
   const V = DB.vehicles(), U = DB.d.users.filter(x => x.papel !== 'admin' || x.opera_veiculos), { T, A, C } = relData();
-  const frota = V.filter(v => !S.rel.vid || v.id === S.rel.vid).map(v => { const t = T.filter(x => x.vehicle_id === v.id), a = A.filter(x => x.vehicle_id === v.id), km = t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), l = a.reduce((s, x) => s + x.litros, 0); return { v, n: t.length, km, l, tot: a.reduce((s, x) => s + x.total, 0), dias: new Set(t.map(x => x.data)).size, kml: l ? km / l : null }; });
+  const frota = relVeiculos().map(v => { const t = T.filter(x => x.vehicle_id === v.id), a = A.filter(x => x.vehicle_id === v.id), km = t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), l = a.reduce((s, x) => s + x.litros, 0); return { v, n: t.length, km, l, tot: a.reduce((s, x) => s + x.total, 0), dias: new Set(t.map(x => x.data)).size, kml: l && !particular(v) ? km / l : null }; });
   const porU = U.map(u => { const t = T.filter(x => x.user_id === u.id), a = A.filter(x => x.user_id === u.id); return { u, n: t.length, km: t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), na: a.length, tot: a.reduce((s, x) => s + x.total, 0) }; }).filter(x => x.n || x.na);
-  const tabs = { viagens: 'Viagens', abastecimentos: 'Abastecimentos', frota: 'Utilização da frota', usuarios: 'Por usuário' };
+  // Reembolso: só veículos particulares, por veículo e por quem registrou
+  const reemb = [...new Map([...T, ...A].filter(x => particular(DB.veh(x.vehicle_id))).map(x => [x.vehicle_id + '|' + x.user_id, x])).values()].map(({ vehicle_id, user_id }) => {
+    const meu = x => x.vehicle_id === vehicle_id && x.user_id === user_id, t = T.filter(meu), a = A.filter(meu), pg = a.filter(x => x.modalidade === 'func'), soma = l => l.reduce((s, x) => s + x.total, 0);
+    return { v: DB.veh(vehicle_id), u: DB.user(user_id), n: t.length, dias: new Set(t.map(x => x.data)).size, km: t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), na: a.length, tot: soma(a), pago: soma(pg) };
+  });
+  const tabs = { viagens: 'Viagens', abastecimentos: 'Abastecimentos', frota: 'Utilização da frota', usuarios: 'Por usuário', reembolso: 'Reembolso (particulares)' };
   let body = '';
-  if (S.relTab === 'viagens') body = table([{ h: 'Data', f: r => fd(r.data) }, { h: 'Veículo', f: r => vehLabel(DB.veh(r.vehicle_id)) }, { h: 'Saída', f: r => esc(r.hora_saida) }, { h: 'KM saída', n: 1, f: r => nf(r.km_saida) }, { h: 'KM chegada', n: 1, f: r => nf(r.km_chegada) }, { h: 'Rodado', n: 1, f: r => nf(r.km_chegada - r.km_saida) }, { h: 'Origem / Destino', f: r => esc(r.origem_destino) }, { h: 'Motorista', f: r => esc(r.motorista) }, { h: 'Finalidade', f: r => esc(r.finalidade) }], T);
-  if (S.relTab === 'abastecimentos') body = table([{ h: 'Data', f: a => fd(a.data) }, { h: 'Veículo', f: a => vehLabel(DB.veh(a.vehicle_id)) }, { h: 'KM', n: 1, f: a => a.km != null ? nf(a.km) : '—' }, { h: 'Posto', f: a => esc(a.posto) }, { h: 'Modalidade', f: a => esc(MOD[a.modalidade]) }, { h: 'Litros', n: 1, f: a => nf(a.litros, 2) }, { h: 'Total', n: 1, f: a => brl(a.total) }], A);
-  if (S.relTab === 'frota') body = table([{ h: 'Veículo', f: r => vehLabel(r.v) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias em uso', n: 1, f: r => r.dias }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Litros', n: 1, f: r => nf(r.l, 1) }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }, { h: 'Km/L (estim.)', n: 1, f: r => r.kml ? nf(r.kml, 1) : '—' }, { h: 'Última km', n: 1, f: r => nf(DB.lastKm(r.v.id).km) }], frota);
+  if (S.relTab === 'viagens') body = table([{ h: 'Data', f: r => fd(r.data) }, { h: 'Veículo', f: r => vehNome(DB.veh(r.vehicle_id)) }, { h: 'Propriedade', f: r => pillProp(DB.veh(r.vehicle_id)) }, { h: 'Saída', f: r => esc(r.hora_saida) }, { h: 'KM saída', n: 1, f: r => nf(r.km_saida) }, { h: 'KM chegada', n: 1, f: r => nf(r.km_chegada) }, { h: 'Rodado', n: 1, f: r => nf(r.km_chegada - r.km_saida) }, { h: 'Origem / Destino', f: r => esc(r.origem_destino) }, { h: 'Motorista', f: r => esc(r.motorista) }, { h: 'Finalidade', f: r => esc(r.finalidade) }], T);
+  if (S.relTab === 'abastecimentos') body = table([{ h: 'Data', f: a => fd(a.data) }, { h: 'Veículo', f: a => vehNome(DB.veh(a.vehicle_id)) }, { h: 'Propriedade', f: a => pillProp(DB.veh(a.vehicle_id)) }, { h: 'KM', n: 1, f: a => a.km != null ? nf(a.km) : '—' }, { h: 'Posto', f: a => esc(a.posto) }, { h: 'Modalidade', f: a => esc(MOD[a.modalidade]) }, { h: 'Litros', n: 1, f: a => nf(a.litros, 2) }, { h: 'Total', n: 1, f: a => brl(a.total) }], A);
+  if (S.relTab === 'frota') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Propriedade', f: r => pillProp(r.v) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias em uso', n: 1, f: r => r.dias }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Litros', n: 1, f: r => nf(r.l, 1) }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }, { h: 'Km/L (estim.)', n: 1, f: r => r.kml ? nf(r.kml, 1) : '—' }, { h: 'Última km', n: 1, f: r => nf(DB.lastKm(r.v.id).km) }], frota);
   if (S.relTab === 'usuarios') body = table([{ h: 'Funcionário', f: r => esc(r.u.nome) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }], porU);
+  if (S.relTab === 'reembolso') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Registrado por', f: r => esc(r.u?.nome || 'Importação') }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias', n: 1, f: r => r.dias }, { h: 'Km a serviço', n: 1, f: r => `<b class="mono">${nf(r.km)}</b>` }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Total abastecido', n: 1, f: r => brl(r.tot) }, { h: 'Pago pelo funcionário', n: 1, f: r => brl(r.pago) }], reemb, 'Nenhum registro de veículo particular no período.') + '<p class="muted" style="font-size:12px;margin:10px 0 0">Km a serviço = soma de (km de chegada − km de saída) de cada viagem; o uso particular entre viagens não entra. Para o comprovante viagem a viagem, filtre "Propriedade: Particular" e exporte em Excel, CSV ou PDF.</p>';
   afterRender.relatorios = () => {
-    ['ini', 'fim', 'vid', 'uid'].forEach(k => { const el = $('#r-' + k); if (el) el.onchange = async () => { S.rel[k] = el.value; if (k === 'ini' || k === 'fim') S.rel.ciclo = false; if (k === 'ini' && window.CLOUD) await CLOUD.ensureSince(el.value).catch(x => toast(x.message)); route(); }; });
+    ['ini', 'fim', 'vid', 'uid', 'prop'].forEach(k => { const el = $('#r-' + k); if (el) el.onchange = async () => { S.rel[k] = el.value; if (k === 'ini' || k === 'fim') S.rel.ciclo = false; if (k === 'ini' && window.CLOUD) await CLOUD.ensureSince(el.value).catch(x => toast(x.message)); route(); }; });
     $$('[data-rt]').forEach(b => b.onclick = () => { S.relTab = b.dataset.rt; route(); });
     $$('[data-at]').forEach(b => b.onclick = () => { const n = new Date(); let i, f = today(); if (b.dataset.at === '7') i = isoDay(addDays(n, -6)); if (b.dataset.at === '30') i = isoDay(addDays(n, -29)); if (b.dataset.at === 'mes') i = isoDay(new Date(n.getFullYear(), n.getMonth(), 1)); if (b.dataset.at === 'ant') { i = isoDay(new Date(n.getFullYear(), n.getMonth() - 1, 1)); f = isoDay(new Date(n.getFullYear(), n.getMonth(), 0)); } Object.assign(S.rel, { ini: i, fim: f, ciclo: false }); route(); });
     $('#r-ciclo')?.addEventListener('click', () => { S.rel.ciclo = true; const C = relCiclos().filter(c => c.ref); if (C.length) Object.assign(S.rel, { ini: C.map(c => c.ref.data).sort()[0], fim: today() }); route(); });
@@ -866,12 +903,13 @@ function rRelatorios() {
   return `<section class="card"><form class="f" onsubmit="return false">
       <label class="fld">Data inicial<input id="r-ini" type="date" value="${S.rel.ini}"></label><label class="fld">Data final<input id="r-fim" type="date" value="${S.rel.fim}"></label>
       <label class="fld">Veículo<select id="r-vid"><option value="">Todos</option>${V.map(v => `<option value="${v.id}" ${S.rel.vid === v.id ? 'selected' : ''}>${esc(v.nome)} – ${esc(v.placa)}</option>`).join('')}</select></label>
+      <label class="fld">Propriedade<select id="r-prop"><option value="">Todas</option>${Object.entries(PROP).map(([k, l]) => `<option value="${k}" ${S.rel.prop === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       ${isAdmin() ? `<label class="fld">Usuário<select id="r-uid"><option value="">Todos</option>${U.map(u => `<option value="${u.id}" ${S.rel.uid === u.id ? 'selected' : ''}>${esc(u.nome)}</option>`).join('')}</select></label>` : ''}
       <div class="w bar">${[['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['mes', 'Este mês'], ['ant', 'Mês anterior']].map(([k, l]) => `<button type="button" class="btn sm sec" data-at="${k}">${l}</button>`).join('')}<button type="button" class="btn sm ${S.rel.ciclo ? '' : 'sec'}" id="r-ciclo">Desde o último abastecimento</button></div></form></section>
   ${C ? `<section class="card"><header><h2>Desde o último abastecimento</h2><span class="grow"></span><span class="muted" style="font-size:12px">cada veículo a partir do seu próprio último abastecimento · emitido em ${new Date().toLocaleString('pt-BR')}</span></header>
     ${table([{ h: 'Veículo', f: c => vehLabel(c.v) }, { h: 'Responsável', f: c => esc(DB.user(c.v.responsavel)?.nome || '—') }, { h: 'Último abastecimento', f: c => c.ref ? `${fd(c.ref.data)} ${esc(hhmm(c.ref.hora))}${c.ref.km != null ? ` · <span class="mono">${nf(c.ref.km)} km</span>` : ' · km não informada'}<div class="muted" style="font-size:12px">${nf(c.ref.litros, 2)} L · ${brl(c.ref.total)}${c.ref.posto ? ' · ' + esc(c.ref.posto) : ''}</div>` : '<span class="pill p-warn">Sem abastecimento: dados insuficientes para gerar o ciclo</span>' },
       { h: 'Viagens', n: 1, f: c => c.ref ? c.T.length : '—' }, { h: 'Km percorridos', n: 1, f: c => c.ref ? `<span class="mono">${nf(c.km)}</span>` : '—' }, { h: 'Abastecimentos', n: 1, f: c => c.ref ? c.A.length : '—' },
-      { h: 'Última utilização', f: c => c.ult ? `${fd(c.ult.data)} · <span class="mono">${nf(c.ult.km_chegada)} km</span>` : c.ref ? '<span class="muted">nenhuma viagem após o abastecimento</span>' : '—' }, { h: 'Conflitos de km', f: c => c.ref ? (c.conflitos ? `<span class="pill p-warn">${c.conflitos}</span>` : '<span class="pill p-ok">0</span>') : '—' }], C, 'Nenhum veículo.')}
+      { h: 'Última utilização', f: c => c.ult ? `${fd(c.ult.data)} · <span class="mono">${nf(c.ult.km_chegada)} km</span>` : c.ref ? '<span class="muted">nenhuma viagem após o abastecimento</span>' : '—' }, { h: 'Conflitos de km', f: c => particular(c.v) ? '<span class="muted">Não se aplica</span>' : c.ref ? (c.conflitos ? `<span class="pill p-warn">${c.conflitos}</span>` : '<span class="pill p-ok">0</span>') : '—' }], C, 'Nenhum veículo.')}
     <p class="muted" style="font-size:12px;margin:10px 0 0">As listas e as exportações abaixo (Excel, CSV e PDF) usam o ciclo de cada veículo, sem misturar veículos. Viagens no mesmo dia do abastecimento entram só se saíram depois do horário dele. Nada é estimado: km ausente aparece como não informada.</p></section>` : ''}
   <section class="kpis"><div class="kpi" style="--tone:var(--cyan)"><span class="k">Viagens</span><span class="v">${T.length}</span></div><div class="kpi" style="--tone:var(--cyan)"><span class="k">Km rodados</span><span class="v">${nf(km)}</span></div><div class="kpi" style="--tone:var(--warn)"><span class="k">Abastecimentos</span><span class="v">${A.length}</span></div><div class="kpi" style="--tone:var(--warn)"><span class="k">Gasto</span><span class="v">${brl0(tot)}</span></div></section>
   <section class="card"><div class="tabs" role="tablist">${Object.entries(tabs).map(([k, l]) => `<button role="tab" data-rt="${k}" class="${S.relTab === k ? 'on' : ''}">${l}</button>`).join('')}</div>${body}
@@ -895,7 +933,7 @@ function exportPdfComprovante() {
     const v = c.v, cab = `<div class="ch"><img src="assets/logo-masters.svg" alt="Master's Engenharia"><span>COMPROVANTE DE UTILIZAÇÃO DO VEÍCULO</span></div>`;
     if (!c.ref) { pg.push(`<section class="cp">${cab}<p class="ci">${b('Veículo', esc(v.nome.toUpperCase()))} &nbsp; ${b('Placa', esc(v.placa))} &nbsp; ${b('Emitido em', em)}</p><p class="cv">Sem abastecimento registrado: dados insuficientes para gerar o ciclo.</p></section>`); continue; }
     const r = c.ref, pr = `${nf(r.litros, 2)} L / ${brl(r.total)}`;
-    const info = [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Último abastecimento', `${fd(r.data)} às ${esc(hhmm(r.hora))}`), b('KM no abastecimento', r.km != null ? r.km : 'não informada'), r.posto ? b('Posto', esc(r.posto)) : '', b('Litros / valor', pr), b('Emitido em', em)].filter(Boolean).join(' &nbsp; ');
+    const info = [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Propriedade', PROP[tipoProp(v)]), b('Último abastecimento', `${fd(r.data)} às ${esc(hhmm(r.hora))}`), b('KM no abastecimento', r.km != null ? r.km : 'não informada'), r.posto ? b('Posto', esc(r.posto)) : '', b('Litros / valor', pr), b('Emitido em', em)].filter(Boolean).join(' &nbsp; ');
     const lin = c.T.map(t => `<tr><td>${fd(t.data)}</td><td>${esc(hhmm(t.hora_saida))}</td><td>${esc(hhmm(t.hora_chegada))}</td><td>${t.km_saida}</td><td>${t.km_chegada}</td><td>${t.km_chegada - t.km_saida}</td><td>${esc(t.origem_destino)}</td><td>${esc(t.motorista || '')}${t.usuario_texto || DB.user(t.user_id) ? ` <small>(reg.: ${esc(t.usuario_texto || DB.user(t.user_id)?.usuario || '')})</small>` : ''}</td><td>${esc(t.finalidade || '')}</td><td>${esc(t.obs || '')}</td></tr>`).join('');
     pg.push(`<section class="cp"><table><thead><tr><th colspan="10" class="tp">${cab}<p class="ci">${info}</p></th></tr>
       <tr class="hd"><th>DATA</th><th>SAÍDA</th><th>CHEGADA</th><th>KM SAÍDA</th><th>KM CHEGADA</th><th>KM PERCORRIDO</th><th>ORIGEM / DESTINO</th><th>MOTORISTA / REGISTRADO POR</th><th>FINALIDADE</th><th>OBSERVAÇÃO</th></tr></thead>
@@ -907,10 +945,11 @@ function exportPdfComprovante() {
   if (!pg.length) return toast('Nenhum veículo para exportar.');
   imprimePdf(pg.join(''), 'comp');
 }
+const obsExport = v => [particular(v) ? 'Veículo particular a serviço da Masters (reembolso de quilometragem).' : '', v.obs].filter(Boolean).join(' '); // modelo oficial não tem campo próprio
 function exportPdfModelo() {
   const { T, A } = relData(), W = [11.66, 14, 17.66, 11.66, 14, 42, 19.83, 12.66, 34.83, 23.33], tw = W.reduce((s, x) => s + x, 0), pages = [];
   const H = ['DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA<br>(legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'ABASTECIMENTO'];
-  for (const v of DB.vehicles().filter(v => !S.rel.vid || v.id === S.rel.vid)) {
+  for (const v of relVeiculos()) {
     const I = itensExport(T.filter(x => x.vehicle_id === v.id), A.filter(x => x.vehicle_id === v.id)); if (!I.length) continue;
     const pv = relPeriodo(v), lk = DB.lastKm(v.id).km, partes = Math.ceil(I.length / 19);
     for (let p = 0; p < partes; p++) {
@@ -925,7 +964,7 @@ function exportPdfModelo() {
         <tr class="h2"><td colspan="2">Veículo: ${esc(v.nome.toUpperCase())}</td><td>Placa: ${esc(v.placa)}</td><td colspan="2"></td><td class="f">Km Final: ${lk ?? ''}</td><td colspan="2">Data Início:  ${fd(pv.ini)}</td><td>Data Final: ${fd(pv.fim)}</td><td class="r">Data Troca Óleo:${v.data_troca_oleo ? ' ' + fd(v.data_troca_oleo) : ''}</td></tr>
         <tr class="h3">${H.map(h => `<td>${h}</td>`).join('')}</tr>${rows.join('')}
         <tr class="d"><td></td><td>Total</td><td>${soma}</td>${'<td></td>'.repeat(7)}</tr>
-        <tr class="h4"><td colspan="10">Observações:${v.obs ? ' ' + esc(v.obs) : ''}</td></tr></table></div>`);
+        <tr class="h4"><td colspan="10">Observações:${obsExport(v) ? ' ' + esc(obsExport(v)) : ''}</td></tr></table></div>`);
     }
   }
   if (!pages.length) return toast('Nenhum registro no período para exportar.');
@@ -950,7 +989,7 @@ async function exportXlsx() {
   if (!window.JSZip) return toast('Biblioteca de Excel indisponível sem conexão.');
   try {
     const tpl = await (await fetch('assets/modelo-diario-de-bordo.xlsx')).arrayBuffer(), { T, A } = relData(), out = [];
-    for (const v of DB.vehicles().filter(v => !S.rel.vid || v.id === S.rel.vid)) {
+    for (const v of relVeiculos()) {
       const I = itensExport(T.filter(x => x.vehicle_id === v.id), A.filter(x => x.vehicle_id === v.id)); if (!I.length) continue;
       const partes = Math.ceil(I.length / 19), lk = DB.lastKm(v.id).km;
       for (let p = 0; p < partes; p++) {
@@ -964,7 +1003,7 @@ async function exportXlsx() {
             [['D', r.hora_saida], ['E', r.hora_chegada], ['F', r.origem_destino], ['G', r.motorista], ['H', r.visto ? 'OK' : ''], ['I', r.finalidade]].forEach(([c, val]) => { if (val) x = putCell(x, c + n, val); }); }
           if (o.f.length) x = putCell(x, 'J' + n, o.f.map(linhaAb).join('\n'));
         });
-        if (v.obs) x = putCell(x, 'A24', 'Observações: ' + v.obs);
+        if (obsExport(v)) x = putCell(x, 'A24', 'Observações: ' + obsExport(v));
         x = x.replace('<f>SUM(C4:C22)</f><v>0</v>', `<v>${soma}</v>`); // Total = km rodados no bloco (não a soma das km de chegada)
         z.file('xl/worksheets/sheet1.xml', x);
         out.push([`diario-bordo-${S.rel.ciclo ? 'desde-ultimo-abastecimento-' + pv.ini + '_' + pv.fim : S.rel.ini + '_' + S.rel.fim}-${v.placa.replace(/\W/g, '')}${partes > 1 ? '-parte' + (p + 1) : ''}.xlsx`, await z.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })]);
@@ -976,12 +1015,12 @@ async function exportXlsx() {
     toast(`${out.length} planilhas geradas no .zip (uma por veículo e por bloco de 19 linhas).`);
   } catch (e) { toast('Falha ao exportar o Excel: ' + e.message); }
 }
-function exportCsv() { // mesmo layout do "Exportar CSV" do sistema anterior (reimportável)
+function exportCsv() { // mesmo layout do "Exportar CSV" do sistema anterior (reimportável); PROPRIEDADE vai no fim para não deslocar as colunas antigas
   const { T, A } = relData(), q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const R = [['Veículo', 'Placa', 'DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA (legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'USUÁRIO', 'KM RODADO']];
-  T.forEach(r => { const v = DB.veh(r.vehicle_id); R.push([v.nome, v.placa, fd(r.data), r.km_saida, r.km_chegada, r.hora_saida, r.hora_chegada, r.origem_destino, r.motorista, r.visto ? 'OK' : '', r.finalidade, r.usuario_texto, r.km_chegada - r.km_saida]); });
-  R.push([], ['Abastecimentos'], ['Veículo', 'Placa', 'Data', 'Hora', 'KM', 'Posto', 'Combustível', 'Litros', 'R$/litro', 'Total', 'Obs.', 'Modalidade']);
-  A.forEach(a => { const v = DB.veh(a.vehicle_id); R.push([v.nome, v.placa, fd(a.data), a.hora, a.km ?? '', a.posto, a.combustivel, a.litros, a.preco_litro, a.total, a.obs, a.modalidade === 'req' ? 'Requisição de combustível Masters' : a.modalidade === 'func' ? 'Abastecimento pago pelo Funcionário' : 'Avulso']); });
+  const R = [['Veículo', 'Placa', 'DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA (legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'USUÁRIO', 'KM RODADO', 'PROPRIEDADE']];
+  T.forEach(r => { const v = DB.veh(r.vehicle_id); R.push([v.nome, v.placa, fd(r.data), r.km_saida, r.km_chegada, r.hora_saida, r.hora_chegada, r.origem_destino, r.motorista, r.visto ? 'OK' : '', r.finalidade, r.usuario_texto, r.km_chegada - r.km_saida, PROP[tipoProp(v)]]); });
+  R.push([], ['Abastecimentos'], ['Veículo', 'Placa', 'Data', 'Hora', 'KM', 'Posto', 'Combustível', 'Litros', 'R$/litro', 'Total', 'Obs.', 'Modalidade', 'Propriedade']);
+  A.forEach(a => { const v = DB.veh(a.vehicle_id); R.push([v.nome, v.placa, fd(a.data), a.hora, a.km ?? '', a.posto, a.combustivel, a.litros, a.preco_litro, a.total, a.obs, a.modalidade === 'req' ? 'Requisição de combustível Masters' : a.modalidade === 'func' ? 'Abastecimento pago pelo Funcionário' : 'Avulso', PROP[tipoProp(v)]]); });
   dl(new Blob(['﻿' + R.map(l => l.map(q).join(';')).join('\r\n')], { type: 'text/csv' }), S.rel.ciclo ? `diario-bordo-desde-ultimo-abastecimento-${today()}.csv` : `diario-bordo-${S.rel.ini}-a-${S.rel.fim}.csv`);
 }
 
