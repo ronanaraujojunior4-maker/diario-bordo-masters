@@ -100,7 +100,8 @@ const PROP = { empresa: 'Empresa', particular: 'Particular' };
 const tipoProp = v => v?.tipo_propriedade === 'particular' ? 'particular' : 'empresa';
 const particular = v => tipoProp(v) === 'particular';
 const VALOR_KM = Number(window.DIARIO_CONFIG?.reembolsoPorKm) || 1.10; // R$ por km rodado em veículo particular (config.js)
-const reembolso = km => Math.round(km * VALOR_KM * 100) / 100;
+const reembolso = (km, valor = VALOR_KM) => Math.round(km * valor * 100) / 100;
+const kmDe = l => l.reduce((s, t) => s + t.km_chegada - t.km_saida, 0);
 
 /* ───────────── Camada de dados (demo) ───────────── */
 const DB = {
@@ -125,15 +126,34 @@ const DB = {
     this.d[lista].splice(i, 1); (this.d.lixeira ||= []).push({ lista, ...r, excluido_em: new Date().toISOString(), excluido_por: S.user.id, motivo_exclusao: motivo || '' });
     this.audit('EXCLUSAO', entidade, id, `${rotulo}. Dados anteriores: ${JSON.stringify(r)}${motivo ? `. Justificativa: ${motivo}` : ''}`); this.save();
   },
+  /* Envios de reembolso (veículos particulares): { id, vehicle_id, valor_km, viagens, km, total, data_ini, data_fim, criado_em, criado_por, desfeito_em, trip_ids } */
+  envios() { return this.d.reembolsos || []; },
+  envioDe(t) { // envio ativo da viagem; índice refeito só quando a lista muda
+    const L = this.envios(); if (this._envL !== L) { this._envL = L; this._envM = new Map(L.filter(e => !e.desfeito_em).flatMap(e => e.trip_ids.map(i => [i, e]))); }
+    return this._envM.get(t.id);
+  },
+  pendente(t) { return particular(this.veh(t.vehicle_id)) && !this.envioDe(t); },
+  enviarReembolso(vid, T) {
+    if (!isAdmin()) throw Error('Somente administradores enviam para reembolso.');
+    if (!T.length || T.some(t => t.vehicle_id !== vid || !this.pendente(t))) throw Error('Há viagem já enviada para reembolso. Atualize e tente de novo.');
+    const D = T.map(t => t.data).sort(), km = kmDe(T), e = { id: uid(), vehicle_id: vid, valor_km: VALOR_KM, viagens: T.length, km, total: reembolso(km), data_ini: D[0], data_fim: D[D.length - 1], criado_em: new Date().toISOString(), criado_por: S.user.id, desfeito_em: null, trip_ids: T.map(t => t.id) };
+    this.d.reembolsos = [e, ...this.envios()]; this.audit('ENVIO_REEMBOLSO', 'reembolso', e.id, `${this.veh(vid).placa}: ${e.viagens} viagens, ${km} km, ${brl(e.total)}.`); this.save(); return e.id;
+  },
+  desfazerReembolso(id) {
+    if (!isAdmin()) throw Error('Somente administradores desfazem um envio.');
+    this.d.reembolsos = this.envios().map(e => e.id === id ? { ...e, desfeito_em: new Date().toISOString(), desfeito_por: S.user.id } : e); this.audit('DESFAZER_REEMBOLSO', 'reembolso', id, 'Viagens voltaram para pendentes.'); this.save();
+  },
+  travaEnviada(t) { if (t && this.envioDe(t)) throw Error('Esta viagem já foi enviada para reembolso. Desfaça o envio em Relatórios antes de mudar data ou km, ou de excluir.'); },
   editTrip(id, p) {
     const t = this.d.trips.find(x => x.id === id); if (!t || !this.canEdit(t)) throw Error('Você só pode editar os seus próprios registros.');
+    if (p.data !== t.data || p.km_saida !== t.km_saida || p.km_chegada !== t.km_chegada) this.travaEnviada(t);
     const antes = JSON.stringify(t); Object.assign(t, p); this.audit('EDITAR_VIAGEM', 'viagem', id, `Antes: ${antes}`); this.save();
   },
   editFuel(id, p) {
     const a = this.d.fuelings.find(x => x.id === id); if (!a || !this.canEdit(a)) throw Error('Você só pode editar os seus próprios registros.');
     const antes = JSON.stringify(a); Object.assign(a, p); this.audit('EDITAR_ABASTECIMENTO', 'abastecimento', id, `Antes: ${antes}`); this.save();
   },
-  delTrip(id, motivo) { const t = this.d.trips.find(x => x.id === id); this.arquivar('trips', id, motivo, 'viagem', `Viagem ${t ? fd(t.data) + ' ' + t.origem_destino : id} excluída`); },
+  delTrip(id, motivo) { const t = this.d.trips.find(x => x.id === id); this.travaEnviada(t); this.arquivar('trips', id, motivo, 'viagem', `Viagem ${t ? fd(t.data) + ' ' + t.origem_destino : id} excluída`); },
   delFuel(id, motivo) { const a = this.d.fuelings.find(x => x.id === id); this.arquivar('fuelings', id, motivo, 'abastecimento', `Abastecimento ${a ? fd(a.data) + ' ' + brl(a.total) : id} excluído`); },
   delVehicle(id, motivo) {
     if (!isAdmin()) throw Error('Somente administradores excluem veículos.');
@@ -250,8 +270,8 @@ const DB = {
 };
 
 /* ───────────── Estado e sessão ───────────── */
-const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '', prop: '' }, importPreview: null, cadTab: 'veiculos' };
-const APP_VERSAO = '20261230-1300';
+const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '', prop: '', reemb: null, envios: null }, importPreview: null, cadTab: 'veiculos' };
+const APP_VERSAO = '20261230-1500';
 const isAdmin = () => S.user?.papel === 'admin';
 const podeOperar = () => !!S.user && (S.user.papel !== 'admin' || !!S.user.opera_veiculos); // funcionário ou administrador que também opera (RONAN)
 const operador = u => u && u.ativo !== false && !u.excluido_em && (u.papel !== 'admin' || u.opera_veiculos); // pode ser responsável/autorizado
@@ -391,7 +411,7 @@ function renderShell() {
       <div class="grp">Operação</div>${main.map(navItem).join('')}
       ${isAdmin() ? `<div class="grp">Administração</div>${adm.map(navItem).join('')}` : ''}
       <div class="foot">
-        <div class="ver muted">Versão 20261230-1300</div>
+        <div class="ver muted">Versão 20261230-1500</div>
         <div class="me"><span class="avatar">${esc(S.user.nome.split(' ').map(p => p[0]).slice(0, 2).join(''))}</span><span class="who"><b>${esc(S.user.nome)}</b><span>${isAdmin() ? (podeOperar() ? 'Administrador e operacional' : 'Administrador') : 'Funcionário'} · ${esc(S.user.usuario)}</span></span></div>
         ${window.CLOUD ? `<button class="lnk" id="mypass" title="Alterar minha senha">${ico('key')}<span class="lbl">Alterar minha senha</span></button>` : ''}
         <button class="lnk" id="collapse" title="Recolher menu">${ico('panel')}<span class="lbl">Recolher menu</span></button>
@@ -858,8 +878,23 @@ function rAbastecimento() {
 }
 
 /* ───────────── 5. Relatórios ───────────── */
+// Reembolso: S.rel.reemb = true/false quando a pessoa escolhe; null = automático (abre em "Desde o último reembolso" ao filtrar particulares ou abrir a aba)
+const modoReemb = () => !S.rel.ciclo && (S.rel.reemb ?? (S.relTab === 'reembolso' || S.rel.prop === 'particular' || (!!S.rel.vid && particular(DB.veh(S.rel.vid)))));
+const enviosRel = () => (S.rel.envios || []).map(id => DB.envios().find(e => e.id === id)).filter(Boolean); // exportação de envios já feitos
+const contaReemb = t => S.rel.envios ? S.rel.envios.includes(DB.envioDe(t)?.id) : DB.pendente(t); // viagem que entra no total a reembolsar
+const valorRel = v => Number(enviosRel().find(e => e.vehicle_id === v.id)?.valor_km) || VALOR_KM;
+const ordT = (a, b) => (a.data + hhmm5(a.hora_saida)).localeCompare(b.data + hhmm5(b.hora_saida)), ordA = (a, b) => (a.data + hhmm5(a.hora)).localeCompare(b.data + hhmm5(b.hora));
+function relReemb() { // viagens pendentes (ou dos envios escolhidos) e abastecimentos do mesmo intervalo, veículo a veículo
+  const E = enviosRel(), u = S.rel.uid, V = S.rel.envios ? relVeiculos() : relVeiculos().filter(particular), T = [], A = [];
+  for (const v of V) {
+    const t = DB.trips().filter(x => x.vehicle_id === v.id && contaReemb(x) && (S.rel.envios || !u || x.user_id === u)); if (!t.length) continue;
+    const e = E.find(x => x.vehicle_id === v.id), D = t.map(x => x.data).sort(), ini = e ? e.data_ini : D[0], fim = e ? e.data_fim : today();
+    T.push(...t); A.push(...DB.fuelings().filter(a => a.vehicle_id === v.id && a.data >= ini && a.data <= fim && (S.rel.envios || !u || a.user_id === u)));
+  }
+  return { T: T.sort(ordT), A: A.sort(ordA) };
+}
 const noFiltro = v => (!S.rel.vid || v?.id === S.rel.vid) && (!S.rel.prop || tipoProp(v) === S.rel.prop);
-const relVeiculos = () => DB.vehicles().filter(noFiltro);
+const relVeiculos = () => S.rel.envios ? DB.d.vehicles.filter(v => enviosRel().some(e => e.vehicle_id === v.id)) : DB.vehicles().filter(noFiltro);
 function relCiclos() { // um ciclo por veículo: do último abastecimento válido DELE até agora
   return relVeiculos().map(v => {
     const c = cicloVeiculo(v); if (!c.ref) return { v, ref: null, T: [], A: [] };
@@ -870,8 +905,9 @@ function relCiclos() { // um ciclo por veículo: do último abastecimento válid
     return { v, ref: c.ref, T, A, km, ult, conflitos: c.conflitos };
   });
 }
-const relPeriodo = v => { if (!S.rel.ciclo) return { ini: S.rel.ini, fim: S.rel.fim }; const r = DB.fuelings().filter(a => a.vehicle_id === v.id).sort((a, b) => (b.data + hhmm5(b.hora)).localeCompare(a.data + hhmm5(a.hora)))[0]; return { ini: r ? r.data : '', fim: today() }; };
+const relPeriodo = v => { if (S.rel.envios || modoReemb()) { const e = enviosRel().find(x => x.vehicle_id === v.id), D = relReemb().T.filter(t => t.vehicle_id === v.id).map(t => t.data); return e ? { ini: e.data_ini, fim: e.data_fim } : { ini: D[0] || '', fim: D[D.length - 1] || '' }; } if (!S.rel.ciclo) return { ini: S.rel.ini, fim: S.rel.fim }; const r = DB.fuelings().filter(a => a.vehicle_id === v.id).sort((a, b) => (b.data + hhmm5(b.hora)).localeCompare(a.data + hhmm5(a.hora)))[0]; return { ini: r ? r.data : '', fim: today() }; };
 function relData() {
+  if (S.rel.envios || modoReemb()) return relReemb();
   if (S.rel.ciclo) { const C = relCiclos(); return { T: C.flatMap(c => c.T), A: C.flatMap(c => c.A), C }; }
   const { ini, fim, uid: u } = S.rel;
   const T = DB.trips().filter(t => t.data >= ini && t.data <= fim && noFiltro(DB.veh(t.vehicle_id)) && (!u || t.user_id === u)).sort((a, b) => (a.data + a.hora_saida).localeCompare(b.data + b.hora_saida));
@@ -882,32 +918,36 @@ function rRelatorios() {
   const V = DB.vehicles(), U = DB.d.users.filter(x => x.papel !== 'admin' || x.opera_veiculos), { T, A, C } = relData();
   const frota = relVeiculos().map(v => { const t = T.filter(x => x.vehicle_id === v.id), a = A.filter(x => x.vehicle_id === v.id), km = t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), l = a.reduce((s, x) => s + x.litros, 0); return { v, n: t.length, km, l, tot: a.reduce((s, x) => s + x.total, 0), dias: new Set(t.map(x => x.data)).size, kml: l && !particular(v) ? km / l : null }; });
   const porU = U.map(u => { const t = T.filter(x => x.user_id === u.id), a = A.filter(x => x.user_id === u.id); return { u, n: t.length, km: t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), na: a.length, tot: a.reduce((s, x) => s + x.total, 0) }; }).filter(x => x.n || x.na);
-  // Reembolso: só veículos particulares, por veículo e por quem registrou
-  const reemb = [...new Map([...T, ...A].filter(x => particular(DB.veh(x.vehicle_id))).map(x => [x.vehicle_id + '|' + x.user_id, x])).values()].map(({ vehicle_id, user_id }) => {
-    const meu = x => x.vehicle_id === vehicle_id && x.user_id === user_id, t = T.filter(meu), a = A.filter(meu), pg = a.filter(x => x.modalidade === 'func'), soma = l => l.reduce((s, x) => s + x.total, 0);
-    return { v: DB.veh(vehicle_id), u: DB.user(user_id), n: t.length, dias: new Set(t.map(x => x.data)).size, km: t.reduce((s, x) => s + x.km_chegada - x.km_saida, 0), na: a.length, tot: soma(a), pago: soma(pg) };
+  // Reembolso: só veículos particulares, por veículo e por quem registrou; viagens já enviadas ficam fora do total
+  const MR = modoReemb(), enviadas = T.filter(t => particular(DB.veh(t.vehicle_id)) && DB.envioDe(t)), temPart = V.some(particular);
+  const reemb = [...new Map([...T.filter(DB.pendente, DB), ...A.filter(x => particular(DB.veh(x.vehicle_id)))].map(x => [x.vehicle_id + '|' + x.user_id, x])).values()].map(({ vehicle_id, user_id }) => {
+    const meu = x => x.vehicle_id === vehicle_id && x.user_id === user_id, t = T.filter(x => meu(x) && DB.pendente(x)), a = A.filter(meu), soma = l => l.reduce((s, x) => s + x.total, 0);
+    return { v: DB.veh(vehicle_id), u: DB.user(user_id), n: t.length, de: t[0]?.data, ate: t[t.length - 1]?.data, km: kmDe(t), na: a.length, tot: soma(a), pago: soma(a.filter(x => x.modalidade === 'func')) };
   });
   const tabs = { viagens: 'Viagens', abastecimentos: 'Abastecimentos', frota: 'Utilização da frota', usuarios: 'Por usuário', reembolso: 'Reembolso (particulares)' };
   let body = '';
-  if (S.relTab === 'viagens') body = table([{ h: 'Data', f: r => fd(r.data) }, { h: 'Veículo', f: r => vehNome(DB.veh(r.vehicle_id)) }, { h: 'Propriedade', f: r => pillProp(DB.veh(r.vehicle_id)) }, { h: 'Saída', f: r => esc(r.hora_saida) }, { h: 'KM saída', n: 1, f: r => nf(r.km_saida) }, { h: 'KM chegada', n: 1, f: r => nf(r.km_chegada) }, { h: 'Rodado', n: 1, f: r => nf(r.km_chegada - r.km_saida) }, { h: 'Origem / Destino', f: r => esc(r.origem_destino) }, { h: 'Motorista', f: r => esc(r.motorista) }, { h: 'Finalidade', f: r => esc(r.finalidade) }], T);
+  if (S.relTab === 'viagens') body = table([{ h: 'Data', f: r => fd(r.data) }, { h: 'Veículo', f: r => vehNome(DB.veh(r.vehicle_id)) }, { h: 'Propriedade', f: r => pillProp(DB.veh(r.vehicle_id)) }, { h: 'Saída', f: r => esc(r.hora_saida) }, { h: 'KM saída', n: 1, f: r => nf(r.km_saida) }, { h: 'KM chegada', n: 1, f: r => nf(r.km_chegada) }, { h: 'Rodado', n: 1, f: r => nf(r.km_chegada - r.km_saida) }, { h: 'Origem / Destino', f: r => esc(r.origem_destino) }, { h: 'Motorista', f: r => esc(r.motorista) }, { h: 'Finalidade', f: r => esc(r.finalidade) }, ...(T.some(t => particular(DB.veh(t.vehicle_id))) ? [{ h: 'Reembolso', f: r => { const e = DB.envioDe(r); return !particular(DB.veh(r.vehicle_id)) ? '—' : e ? `<span class="pill p-ok">Enviada ${fd(isoDay(new Date(e.criado_em)))}</span>` : '<span class="pill p-mute">Pendente</span>'; } }] : [])], T);
   if (S.relTab === 'abastecimentos') body = table([{ h: 'Data', f: a => fd(a.data) }, { h: 'Veículo', f: a => vehNome(DB.veh(a.vehicle_id)) }, { h: 'Propriedade', f: a => pillProp(DB.veh(a.vehicle_id)) }, { h: 'KM', n: 1, f: a => a.km != null ? nf(a.km) : '—' }, { h: 'Posto', f: a => esc(a.posto) }, { h: 'Modalidade', f: a => esc(MOD[a.modalidade]) }, { h: 'Litros', n: 1, f: a => nf(a.litros, 2) }, { h: 'Total', n: 1, f: a => brl(a.total) }], A);
   if (S.relTab === 'frota') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Propriedade', f: r => pillProp(r.v) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias em uso', n: 1, f: r => r.dias }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Litros', n: 1, f: r => nf(r.l, 1) }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }, { h: 'Km/L (estim.)', n: 1, f: r => r.kml ? nf(r.kml, 1) : '—' }, { h: 'Última km', n: 1, f: r => nf(DB.lastKm(r.v.id).km) }], frota);
   if (S.relTab === 'usuarios') body = table([{ h: 'Funcionário', f: r => esc(r.u.nome) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }], porU);
-  if (S.relTab === 'reembolso') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Registrado por', f: r => esc(r.u?.nome || 'Importação') }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias', n: 1, f: r => r.dias }, { h: 'Km a serviço', n: 1, f: r => `<b class="mono">${nf(r.km)}</b>` }, { h: `Reembolso (${brl(VALOR_KM)}/km)`, n: 1, f: r => `<b class="mono">${brl(reembolso(r.km))}</b>` }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Total abastecido', n: 1, f: r => brl(r.tot) }, { h: 'Pago pelo funcionário', n: 1, f: r => brl(r.pago) }], reemb, 'Nenhum registro de veículo particular no período.') + (reemb.length ? `<div class="msg info" style="margin-top:10px"><span>Total a reembolsar por km: <b>${nf(reemb.reduce((s, r) => s + r.km, 0))} km × ${brl(VALOR_KM)} = ${brl(reembolso(reemb.reduce((s, r) => s + r.km, 0)))}</b></span></div>` : '') + '<p class="muted" style="font-size:12px;margin:10px 0 0">O reembolso considera só os km; abastecimentos aparecem para conferência e não são somados. Km a serviço = soma de (km de chegada − km de saída) de cada viagem; o uso particular entre viagens não entra. Para o comprovante viagem a viagem, filtre "Propriedade: Particular" e exporte em Excel, CSV ou PDF.</p>';
+  if (S.relTab === 'reembolso') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Registrado por', f: r => esc(r.u?.nome || 'Importação') }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Período', f: r => r.de ? `${fd(r.de)} a ${fd(r.ate)}` : '—' }, { h: 'Km a serviço', n: 1, f: r => `<b class="mono">${nf(r.km)}</b>` }, { h: `Reembolso (${brl(VALOR_KM)}/km)`, n: 1, f: r => `<b class="mono">${brl(reembolso(r.km))}</b>` }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Total abastecido', n: 1, f: r => brl(r.tot) }, { h: 'Pago pelo funcionário', n: 1, f: r => brl(r.pago) }], reemb, MR ? 'Nenhuma viagem pendente de reembolso.' : 'Nenhuma viagem pendente neste período.') + (reemb.length ? `<div class="msg info" style="margin-top:10px"><span>Total a reembolsar por km: <b>${nf(reemb.reduce((s, r) => s + r.km, 0))} km × ${brl(VALOR_KM)} = ${brl(reembolso(reemb.reduce((s, r) => s + r.km, 0)))}</b></span></div>` : '') + '<p class="muted" style="font-size:12px;margin:10px 0 0">Ao baixar o PDF ou o Excel, o administrador escolhe entre só conferir e enviar para reembolso. O reembolso considera só os km; abastecimentos aparecem para conferência e não são somados. Km a serviço = soma de (km de chegada − km de saída) de cada viagem; o uso particular entre viagens não entra.</p>' + rEnvios();
   afterRender.relatorios = () => {
-    ['ini', 'fim', 'vid', 'uid', 'prop'].forEach(k => { const el = $('#r-' + k); if (el) el.onchange = async () => { S.rel[k] = el.value; if (k === 'ini' || k === 'fim') S.rel.ciclo = false; if (k === 'ini' && window.CLOUD) await CLOUD.ensureSince(el.value).catch(x => toast(x.message)); route(); }; });
+    ['ini', 'fim', 'vid', 'uid', 'prop'].forEach(k => { const el = $('#r-' + k); if (el) el.onchange = async () => { S.rel[k] = el.value; if (k === 'ini' || k === 'fim') { S.rel.ciclo = false; S.rel.reemb = false; } if (k === 'vid' || k === 'prop') S.rel.reemb = null; if (k === 'ini' && window.CLOUD) await CLOUD.ensureSince(el.value).catch(x => toast(x.message)); route(); }; });
     $$('[data-rt]').forEach(b => b.onclick = () => { S.relTab = b.dataset.rt; route(); });
-    $$('[data-at]').forEach(b => b.onclick = () => { const n = new Date(); let i, f = today(); if (b.dataset.at === '7') i = isoDay(addDays(n, -6)); if (b.dataset.at === '30') i = isoDay(addDays(n, -29)); if (b.dataset.at === 'mes') i = isoDay(new Date(n.getFullYear(), n.getMonth(), 1)); if (b.dataset.at === 'ant') { i = isoDay(new Date(n.getFullYear(), n.getMonth() - 1, 1)); f = isoDay(new Date(n.getFullYear(), n.getMonth(), 0)); } Object.assign(S.rel, { ini: i, fim: f, ciclo: false }); route(); });
+    $$('[data-at]').forEach(b => b.onclick = () => { const n = new Date(); let i, f = today(); if (b.dataset.at === '7') i = isoDay(addDays(n, -6)); if (b.dataset.at === '30') i = isoDay(addDays(n, -29)); if (b.dataset.at === 'mes') i = isoDay(new Date(n.getFullYear(), n.getMonth(), 1)); if (b.dataset.at === 'ant') { i = isoDay(new Date(n.getFullYear(), n.getMonth() - 1, 1)); f = isoDay(new Date(n.getFullYear(), n.getMonth(), 0)); } Object.assign(S.rel, { ini: i, fim: f, ciclo: false, reemb: false }); route(); });
+    $('#r-reemb')?.addEventListener('click', () => { Object.assign(S.rel, { ciclo: false, reemb: true }); route(); });
+    bindEnvios();
     $('#r-ciclo')?.addEventListener('click', () => { S.rel.ciclo = true; const C = relCiclos().filter(c => c.ref); if (C.length) Object.assign(S.rel, { ini: C.map(c => c.ref.data).sort()[0], fim: today() }); route(); });
-    $('#x-xlsx')?.addEventListener('click', exportXlsx); $('#x-csv')?.addEventListener('click', exportCsv); $('#x-pdf')?.addEventListener('click', () => S.rel.ciclo ? exportPdfComprovante() : exportPdfModelo());
+    $('#x-xlsx')?.addEventListener('click', () => baixarRel(exportXlsx)); $('#x-csv')?.addEventListener('click', exportCsv); $('#x-pdf')?.addEventListener('click', () => baixarRel(exportPdf));
   };
   const km = T.reduce((s, t) => s + t.km_chegada - t.km_saida, 0), tot = A.reduce((s, a) => s + a.total, 0);
   return `<section class="card"><form class="f" onsubmit="return false">
-      <label class="fld">Data inicial<input id="r-ini" type="date" value="${S.rel.ini}"></label><label class="fld">Data final<input id="r-fim" type="date" value="${S.rel.fim}"></label>
+      <label class="fld">Data inicial<input id="r-ini" type="date" value="${MR ? '' : S.rel.ini}"></label><label class="fld">Data final<input id="r-fim" type="date" value="${MR ? '' : S.rel.fim}"></label>
       <label class="fld">Veículo<select id="r-vid"><option value="">Todos</option>${V.map(v => `<option value="${v.id}" ${S.rel.vid === v.id ? 'selected' : ''}>${esc(v.nome)} – ${esc(v.placa)}</option>`).join('')}</select></label>
       <label class="fld">Propriedade<select id="r-prop"><option value="">Todas</option>${Object.entries(PROP).map(([k, l]) => `<option value="${k}" ${S.rel.prop === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       ${isAdmin() ? `<label class="fld">Usuário<select id="r-uid"><option value="">Todos</option>${U.map(u => `<option value="${u.id}" ${S.rel.uid === u.id ? 'selected' : ''}>${esc(u.nome)}</option>`).join('')}</select></label>` : ''}
-      <div class="w bar">${[['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['mes', 'Este mês'], ['ant', 'Mês anterior']].map(([k, l]) => `<button type="button" class="btn sm sec" data-at="${k}">${l}</button>`).join('')}<button type="button" class="btn sm ${S.rel.ciclo ? '' : 'sec'}" id="r-ciclo">Desde o último abastecimento</button></div></form></section>
+      <div class="w bar">${[['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['mes', 'Este mês'], ['ant', 'Mês anterior']].map(([k, l]) => `<button type="button" class="btn sm sec" data-at="${k}">${l}</button>`).join('')}<button type="button" class="btn sm ${S.rel.ciclo ? '' : 'sec'}" id="r-ciclo">Desde o último abastecimento</button>${temPart ? `<button type="button" class="btn sm ${MR ? '' : 'sec'}" id="r-reemb">Desde o último reembolso</button>` : ''}</div></form></section>
+  ${MR ? `<div class="msg info">${ico('route')}<span>Desde o último reembolso: só viagens de veículos particulares ainda não enviadas${T.length ? `, de ${fd(T[0].data)} a ${fd(T[T.length - 1].data)}` : ''}.</span></div>` : enviadas.length ? `<div class="msg warn">${ico('alert')}<span>${enviadas.length} ${enviadas.length > 1 ? 'viagens deste período já foram enviadas' : 'viagem deste período já foi enviada'} para reembolso e ${enviadas.length > 1 ? 'ficam' : 'fica'} fora do total a reembolsar.</span></div>` : ''}
   ${C ? `<section class="card"><header><h2>Desde o último abastecimento</h2><span class="grow"></span><span class="muted" style="font-size:12px">cada veículo a partir do seu próprio último abastecimento · emitido em ${new Date().toLocaleString('pt-BR')}</span></header>
     ${table([{ h: 'Veículo', f: c => vehLabel(c.v) }, { h: 'Responsável', f: c => esc(DB.user(c.v.responsavel)?.nome || '—') }, { h: 'Último abastecimento', f: c => c.ref ? `${fd(c.ref.data)} ${esc(hhmm(c.ref.hora))}${c.ref.km != null ? ` · <span class="mono">${nf(c.ref.km)} km</span>` : ' · km não informada'}<div class="muted" style="font-size:12px">${nf(c.ref.litros, 2)} L · ${brl(c.ref.total)}${c.ref.posto ? ' · ' + esc(c.ref.posto) : ''}</div>` : '<span class="pill p-warn">Sem abastecimento: dados insuficientes para gerar o ciclo</span>' },
       { h: 'Viagens', n: 1, f: c => c.ref ? c.T.length : '—' }, { h: 'Km percorridos', n: 1, f: c => c.ref ? `<span class="mono">${nf(c.km)}</span>` : '—' }, { h: 'Abastecimentos', n: 1, f: c => c.ref ? c.A.length : '—' },
@@ -918,6 +958,39 @@ function rRelatorios() {
   <header style="margin:16px 0 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
   ${inFrame ? `<div class="msg info" style="flex:1">${ico('file')}<span>Exportação para Excel (no layout "Controle de Utilização Veículo"), CSV no formato do sistema anterior e PDF ficam disponíveis na versão publicada do sistema. Este visualizador de demonstração bloqueia downloads.</span></div>` : `<div class="bar"><button class="btn" id="x-xlsx">${ico('file')}Exportar Excel</button><button class="btn sec" id="x-csv">Exportar CSV</button><button class="btn sec" id="x-pdf">Exportar PDF</button></div>`}
   </header></section>`;
+}
+// Mesmo padrão para empresa e particular: relatório por marco (último abastecimento ou último reembolso) = Comprovante; por período = modelo oficial.
+const exportPdf = () => S.rel.ciclo || S.rel.envios || modoReemb() ? exportPdfComprovante() : exportPdfModelo();
+// Ao baixar PDF/Excel com viagens pendentes, o administrador escolhe: só conferência (nada muda) ou enviar para reembolso (o relatório vira o marco).
+function baixarRel(exportar) {
+  const P = relData().T.filter(t => DB.pendente(t)); if (!isAdmin() || !P.length) return exportar();
+  const G = [...new Set(P.map(t => t.vehicle_id))].map(id => ({ v: DB.veh(id), T: P.filter(t => t.vehicle_id === id) }));
+  dialog(`<div class="dh"><h2>Este relatório é para quê?</h2></div><div class="dialog-body">${G.map(g => `<p style="margin:0">${vehNome(g.v)}: ${g.T.length} ${g.T.length > 1 ? 'viagens' : 'viagem'}, ${nf(kmDe(g.T))} km, <b>${brl(reembolso(kmDe(g.T)))}</b></p>`).join('')}
+    <p class="muted" style="margin:0;font-size:13px">Enviar para reembolso marca estas viagens como enviadas, e o próximo relatório começa depois delas. Se for engano, use Desfazer na aba Reembolso.</p><div id="rb-err"></div></div>
+    <div class="dialog-foot"><button class="btn sec" id="c">Cancelar</button><button class="btn sec" id="rb-c">Só conferência</button><button class="btn" id="rb-e">Enviar para reembolso</button></div>`, d => {
+    $('#c', d).onclick = closeDlg; $('#rb-c', d).onclick = () => { closeDlg(); exportar(); };
+    $('#rb-e', d).onclick = async () => {
+      const B = $$('button', d); B.forEach(b => b.disabled = true); const ids = [];
+      try { for (const g of G) ids.push(await DB.enviarReembolso(g.v.id, g.T)); }
+      catch (x) { if (!ids.length) { B.forEach(b => b.disabled = false); $('#rb-err').innerHTML = `<div class="msg err">${esc(x.message)}</div>`; return; } toast(x.message); }
+      closeDlg(); await baixarEnvios(ids, exportar); toast('Enviado para reembolso. O próximo relatório começa depois destas viagens.');
+    };
+  });
+}
+async function baixarEnvios(ids, exportar) { // relatório exatamente com as viagens e o valor por km dos envios
+  try {
+    if (window.CLOUD) await CLOUD.ensureSince(DB.envios().filter(e => ids.includes(e.id)).map(e => e.data_ini).sort()[0]);
+    S.rel.envios = ids; await exportar();
+  } catch (x) { toast('Falha ao gerar o relatório: ' + x.message); } finally { S.rel.envios = null; route(); }
+}
+function rEnvios() {
+  const L = DB.envios().filter(e => { const v = DB.veh(e.vehicle_id); return v && DB.canSee(v) && (!S.rel.vid || v.id === S.rel.vid); }).sort((a, b) => b.criado_em.localeCompare(a.criado_em)); if (!L.length) return '';
+  return `<h3 style="margin:18px 0 8px;font-size:15px">Envios para reembolso</h3>` + table([{ h: 'Enviado em', f: e => `${fdt(e.criado_em)}<div class="muted" style="font-size:12px">${esc(DB.user(e.criado_por)?.nome || '')}</div>` }, { h: 'Veículo', f: e => vehNome(DB.veh(e.vehicle_id)) }, { h: 'Período', f: e => `${fd(e.data_ini)} a ${fd(e.data_fim)}` }, { h: 'Viagens', n: 1, f: e => e.viagens }, { h: 'Km', n: 1, f: e => nf(e.km) }, { h: 'R$/km', n: 1, f: e => nf(e.valor_km, 2) }, { h: 'Total', n: 1, f: e => `<b>${brl(e.total)}</b>` },
+    { h: '', f: e => e.desfeito_em ? `<span class="pill p-mute">Desfeito ${fdt(e.desfeito_em)}</span>` : `<span style="display:inline-flex;gap:6px">${inFrame ? '' : `<button class="btn sm sec" data-ep="${e.id}">PDF</button><button class="btn sm sec" data-ex="${e.id}">Excel</button>`}${isAdmin() ? `<button class="btn sm sec danger-t" data-ed="${e.id}">Desfazer</button>` : ''}</span>` }], L);
+}
+function bindEnvios() {
+  $$('[data-ep]').forEach(b => b.onclick = () => baixarEnvios([b.dataset.ep], exportPdf)); $$('[data-ex]').forEach(b => b.onclick = () => baixarEnvios([b.dataset.ex], exportXlsx));
+  $$('[data-ed]').forEach(b => b.onclick = () => { const e = DB.envios().find(x => x.id === b.dataset.ed); dialog(`<div class="dh"><h2>Desfazer este envio?</h2></div><div class="dialog-body"><p style="margin:0">${vehNome(DB.veh(e.vehicle_id))}: ${e.viagens} viagens, ${brl(e.total)}. As viagens voltam a aparecer como pendentes no próximo relatório.</p></div><div class="dialog-foot"><button class="btn sec" id="c">Cancelar</button><button class="btn" id="o">Desfazer envio</button></div>`, d => { $('#c', d).onclick = closeDlg; $('#o', d).onclick = async () => { try { await DB.desfazerReembolso(e.id); closeDlg(); toast('Envio desfeito. As viagens estão pendentes de novo.'); route(); } catch (x) { closeDlg(); toast(x.message); } }; }); });
 }
 // PDF no mesmo layout da planilha oficial "Controle de Utilização Veículo" (assets/modelo-diario-de-bordo.xlsx):
 // mesmas linhas, colunas, larguras, textos, fontes e logotipo; uma folha A4 paisagem por veículo e bloco de 19 linhas, como no Excel.
@@ -931,29 +1004,34 @@ function imprimePdf(html, cls) { // monta as folhas em #pdfm e abre a impressão
 // "Desde o último abastecimento": mesmo comprovante que o sistema anterior gerava (Comprovante de Utilização do Veículo), um por veículo.
 function exportPdfComprovante() {
   const em = new Date().toLocaleString('pt-BR'), b = (k, v) => `<b>${k}:</b> ${v}`, pg = [];
-  for (const c of relCiclos()) {
+  const RB = !!S.rel.envios || modoReemb(), marco = RB ? 'reembolso' : 'abastecimento', R = RB ? relReemb() : null;
+  const itens = RB ? relVeiculos().map(v => { const T = R.T.filter(t => t.vehicle_id === v.id); return { v, T, km: kmDe(T), ult: T[T.length - 1] }; }).filter(c => c.T.length) : relCiclos();
+  for (const c of itens) {
     const v = c.v, cab = `<div class="ch"><img src="assets/logo-masters.svg" alt="Master's Engenharia"><span>COMPROVANTE DE UTILIZAÇÃO DO VEÍCULO</span></div>`;
-    if (!c.ref) { pg.push(`<section class="cp">${cab}<p class="ci">${b('Veículo', esc(v.nome.toUpperCase()))} &nbsp; ${b('Placa', esc(v.placa))} &nbsp; ${b('Emitido em', em)}</p><p class="cv">Sem abastecimento registrado: dados insuficientes para gerar o ciclo.</p></section>`); continue; }
-    const r = c.ref, pr = `${nf(r.litros, 2)} L / ${brl(r.total)}`;
-    const info = [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Propriedade', PROP[tipoProp(v)]), b('Último abastecimento', `${fd(r.data)} às ${esc(hhmm(r.hora))}`), b('KM no abastecimento', r.km != null ? r.km : 'não informada'), r.posto ? b('Posto', esc(r.posto)) : '', b('Litros / valor', pr), b('Emitido em', em)].filter(Boolean).join(' &nbsp; ');
+    if (!RB && !c.ref) { pg.push(`<section class="cp">${cab}<p class="ci">${b('Veículo', esc(v.nome.toUpperCase()))} &nbsp; ${b('Placa', esc(v.placa))} &nbsp; ${b('Emitido em', em)}</p><p class="cv">Sem abastecimento registrado: dados insuficientes para gerar o ciclo.</p></section>`); continue; }
+    const r = c.ref, pr = RB ? '' : `${nf(r.litros, 2)} L / ${brl(r.total)}`;
+    const env = enviosRel().find(e => e.vehicle_id === v.id), ant = DB.envios().filter(e => e.vehicle_id === v.id && !e.desfeito_em && (!env || e.criado_em < env.criado_em)).sort((x, y) => y.criado_em.localeCompare(x.criado_em))[0], dia = e => fd(isoDay(new Date(e.criado_em)));
+    const info = RB ? [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Propriedade', 'Particular'), b('Último reembolso', ant ? dia(ant) : 'nenhum anterior'), b('Período', `${fd(c.T[0].data)} a ${fd(c.ult.data)}`), env ? b('Enviado para reembolso em', dia(env)) : '', b('Emitido em', em)].filter(Boolean).join(' &nbsp; ') : [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Propriedade', PROP[tipoProp(v)]), b('Último abastecimento', `${fd(r.data)} às ${esc(hhmm(r.hora))}`), b('KM no abastecimento', r.km != null ? r.km : 'não informada'), r.posto ? b('Posto', esc(r.posto)) : '', b('Litros / valor', pr), b('Emitido em', em)].filter(Boolean).join(' &nbsp; ');
     const lin = c.T.map(t => `<tr><td>${fd(t.data)}</td><td>${esc(hhmm(t.hora_saida))}</td><td>${esc(hhmm(t.hora_chegada))}</td><td>${t.km_saida}</td><td>${t.km_chegada}</td><td>${t.km_chegada - t.km_saida}</td><td>${esc(t.origem_destino)}</td><td>${esc(t.motorista || '')}${t.usuario_texto || DB.user(t.user_id) ? ` <small>(reg.: ${esc(t.usuario_texto || DB.user(t.user_id)?.usuario || '')})</small>` : ''}</td><td>${esc(t.finalidade || '')}</td><td>${esc(t.obs || '')}</td></tr>`).join('');
     pg.push(`<section class="cp"><table><thead><tr><th colspan="10" class="tp">${cab}<p class="ci">${info}</p></th></tr>
       <tr class="hd"><th>DATA</th><th>SAÍDA</th><th>CHEGADA</th><th>KM SAÍDA</th><th>KM CHEGADA</th><th>KM PERCORRIDO</th><th>ORIGEM / DESTINO</th><th>MOTORISTA / REGISTRADO POR</th><th>FINALIDADE</th><th>OBSERVAÇÃO</th></tr></thead>
       <tbody>${lin || '<tr><td colspan="10" class="cv">Nenhuma viagem registrada após o último abastecimento.</td></tr>'}
-      <tr class="ft"><td colspan="10">${b('Total de viagens desde o abastecimento', c.T.length)} &nbsp; ${b('Total de KM percorridos', c.km + ' km')}${particular(v) ? ` &nbsp; ${b('Reembolso', `${c.km} km × ${brl(VALOR_KM)} = ${brl(reembolso(c.km))}`)}` : ''}</td></tr>
+      <tr class="ft"><td colspan="10">${b(`Total de viagens desde o ${marco}`, c.T.length)} &nbsp; ${b('Total de KM percorridos', c.km + ' km')}${RB || particular(v) ? ` &nbsp; ${b('Reembolso', txtReemb(v, c.T))}` : ''}</td></tr>
       <tr class="ft"><td colspan="10">${b('Última utilização registrada', c.ult ? `${fd(c.ult.data)} — KM ${c.ult.km_chegada}` : 'nenhuma viagem após o abastecimento')}</td></tr>
       <tr class="ft as"><td colspan="10">Responsável pelo veículo: ______________________________ &nbsp; Visto / liberação: ______________________________</td></tr></tbody></table></section>`);
   }
-  if (!pg.length) return toast('Nenhum veículo para exportar.');
+  if (!pg.length) return toast(RB ? 'Nenhuma viagem pendente de reembolso.' : 'Nenhum veículo para exportar.');
   imprimePdf(pg.join(''), 'comp');
 }
-const obsExport = (v, km) => [particular(v) ? `Veículo particular a serviço da Masters. Reembolso desta folha: ${km} km × ${brl(VALOR_KM)} = ${brl(reembolso(km))}.` : '', v.obs].filter(Boolean).join(' '); // modelo oficial não tem campo próprio
+const kmFinal = (v, I) => (particular(v) && I.map(o => o.t).filter(Boolean).pop()?.km_chegada) || DB.lastKm(v.id).km; // particular: da última viagem do relatório
+const txtReemb = (v, T) => { const c = T.filter(contaReemb), f = T.length - c.length, km = kmDe(c), vk = valorRel(v); return `${km} km × ${brl(vk)} = ${brl(reembolso(km, vk))}${f ? ` (${f} já ${f > 1 ? 'enviadas' : 'enviada'}, fora do total)` : ''}`; };
+const obsExport = (v, L) => [particular(v) || S.rel.envios ? `Veículo particular a serviço da Masters. Reembolso desta folha: ${txtReemb(v, L.map(o => o.t).filter(Boolean))}.` : '', v.obs].filter(Boolean).join(' '); // modelo oficial não tem campo próprio
 function exportPdfModelo() {
   const { T, A } = relData(), W = [11.66, 14, 17.66, 11.66, 14, 42, 19.83, 12.66, 34.83, 23.33], tw = W.reduce((s, x) => s + x, 0), pages = [];
   const H = ['DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA<br>(legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'ABASTECIMENTO'];
   for (const v of relVeiculos()) {
     const I = itensExport(T.filter(x => x.vehicle_id === v.id), A.filter(x => x.vehicle_id === v.id)); if (!I.length) continue;
-    const pv = relPeriodo(v), lk = DB.lastKm(v.id).km, partes = Math.ceil(I.length / 19);
+    const pv = relPeriodo(v), lk = kmFinal(v, I), partes = Math.ceil(I.length / 19);
     for (let p = 0; p < partes; p++) {
       const L = I.slice(p * 19, p * 19 + 19); let soma = 0;
       const rows = [...Array(19)].map((_, i) => {
@@ -966,7 +1044,7 @@ function exportPdfModelo() {
         <tr class="h2"><td colspan="2">Veículo: ${esc(v.nome.toUpperCase())}</td><td>Placa: ${esc(v.placa)}</td><td colspan="2"></td><td class="f">Km Final: ${lk ?? ''}</td><td colspan="2">Data Início:  ${fd(pv.ini)}</td><td>Data Final: ${fd(pv.fim)}</td><td class="r">Data Troca Óleo:${v.data_troca_oleo ? ' ' + fd(v.data_troca_oleo) : ''}</td></tr>
         <tr class="h3">${H.map(h => `<td>${h}</td>`).join('')}</tr>${rows.join('')}
         <tr class="d"><td></td><td>Total</td><td>${soma}</td>${'<td></td>'.repeat(7)}</tr>
-        <tr class="h4"><td colspan="10">Observações:${obsExport(v, soma) ? ' ' + esc(obsExport(v, soma)) : ''}</td></tr></table></div>`);
+        <tr class="h4"><td colspan="10">Observações:${obsExport(v, L) ? ' ' + esc(obsExport(v, L)) : ''}</td></tr></table></div>`);
     }
   }
   if (!pages.length) return toast('Nenhum registro no período para exportar.');
@@ -993,37 +1071,38 @@ async function exportXlsx() {
     const tpl = await (await fetch('assets/modelo-diario-de-bordo.xlsx')).arrayBuffer(), { T, A } = relData(), out = [];
     for (const v of relVeiculos()) {
       const I = itensExport(T.filter(x => x.vehicle_id === v.id), A.filter(x => x.vehicle_id === v.id)); if (!I.length) continue;
-      const partes = Math.ceil(I.length / 19), lk = DB.lastKm(v.id).km;
+      const partes = Math.ceil(I.length / 19), lk = kmFinal(v, I);
       for (let p = 0; p < partes; p++) {
         const z = await JSZip.loadAsync(tpl); let x = await z.file('xl/worksheets/sheet1.xml').async('string'), soma = 0;
         x = putCell(x, 'A2', 'Veículo: ' + v.nome.toUpperCase()); x = putCell(x, 'C2', 'Placa: ' + v.placa); x = putCell(x, 'F2', 'Km Final: ' + (lk ?? ''));
         const pv = relPeriodo(v); x = putCell(x, 'G2', 'Data Início:  ' + fd(pv.ini)); x = putCell(x, 'I2', 'Data Final: ' + fd(pv.fim));
         x = putCell(x, 'J1', 'KM Troca Óleo:' + (v.km_troca_oleo ? ' ' + v.km_troca_oleo : '')); x = putCell(x, 'J2', 'Data Troca Óleo:' + (v.data_troca_oleo ? ' ' + fd(v.data_troca_oleo) : ''));
-        I.slice(p * 19, p * 19 + 19).forEach((o, i) => {
+        const L = I.slice(p * 19, p * 19 + 19);
+        L.forEach((o, i) => {
           const n = 4 + i, r = o.t;
           if (r) { const sd = serial(r.data); if (sd) x = putCell(x, 'A' + n, sd, 1); x = putCell(x, 'B' + n, r.km_saida, 1); x = putCell(x, 'C' + n, r.km_chegada, 1); soma += r.km_chegada - r.km_saida;
             [['D', r.hora_saida], ['E', r.hora_chegada], ['F', r.origem_destino], ['G', r.motorista], ['H', r.visto ? 'OK' : ''], ['I', r.finalidade]].forEach(([c, val]) => { if (val) x = putCell(x, c + n, val); }); }
           if (o.f.length) x = putCell(x, 'J' + n, o.f.map(linhaAb).join('\n'));
         });
-        if (obsExport(v, soma)) x = putCell(x, 'A24', 'Observações: ' + obsExport(v, soma));
+        if (obsExport(v, L)) x = putCell(x, 'A24', 'Observações: ' + obsExport(v, L));
         x = x.replace('<f>SUM(C4:C22)</f><v>0</v>', `<v>${soma}</v>`); // Total = km rodados no bloco (não a soma das km de chegada)
         z.file('xl/worksheets/sheet1.xml', x);
-        out.push([`diario-bordo-${S.rel.ciclo ? 'desde-ultimo-abastecimento-' + pv.ini + '_' + pv.fim : S.rel.ini + '_' + S.rel.fim}-${v.placa.replace(/\W/g, '')}${partes > 1 ? '-parte' + (p + 1) : ''}.xlsx`, await z.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })]);
+        out.push([`diario-bordo-${S.rel.envios || modoReemb() ? 'reembolso-' + pv.ini + '_' + pv.fim : S.rel.ciclo ? 'desde-ultimo-abastecimento-' + pv.ini + '_' + pv.fim : S.rel.ini + '_' + S.rel.fim}-${v.placa.replace(/\W/g, '')}${partes > 1 ? '-parte' + (p + 1) : ''}.xlsx`, await z.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })]);
       }
     }
     if (!out.length) return toast('Nenhum registro no período para exportar.');
     if (out.length === 1) return dl(out[0][1], out[0][0]);
-    const zz = new JSZip(); out.forEach(([n, b]) => zz.file(n, b)); dl(await zz.generateAsync({ type: 'blob' }), (S.rel.ciclo ? `diario-bordo-desde-ultimo-abastecimento-${today()}.zip` : `diario-bordo-${S.rel.ini}_${S.rel.fim}.zip`));
+    const zz = new JSZip(); out.forEach(([n, b]) => zz.file(n, b)); dl(await zz.generateAsync({ type: 'blob' }), (S.rel.envios || modoReemb() ? `diario-bordo-reembolso-${today()}.zip` : S.rel.ciclo ? `diario-bordo-desde-ultimo-abastecimento-${today()}.zip` : `diario-bordo-${S.rel.ini}_${S.rel.fim}.zip`));
     toast(`${out.length} planilhas geradas no .zip (uma por veículo e por bloco de 19 linhas).`);
   } catch (e) { toast('Falha ao exportar o Excel: ' + e.message); }
 }
 function exportCsv() { // mesmo layout do "Exportar CSV" do sistema anterior (reimportável); PROPRIEDADE vai no fim para não deslocar as colunas antigas
   const { T, A } = relData(), q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const R = [['Veículo', 'Placa', 'DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA (legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'USUÁRIO', 'KM RODADO', 'PROPRIEDADE', 'REEMBOLSO (R$)']];
-  T.forEach(r => { const v = DB.veh(r.vehicle_id); R.push([v.nome, v.placa, fd(r.data), r.km_saida, r.km_chegada, r.hora_saida, r.hora_chegada, r.origem_destino, r.motorista, r.visto ? 'OK' : '', r.finalidade, r.usuario_texto, r.km_chegada - r.km_saida, PROP[tipoProp(v)], particular(v) ? nf(reembolso(r.km_chegada - r.km_saida), 2) : '']); });
+  T.forEach(r => { const v = DB.veh(r.vehicle_id); R.push([v.nome, v.placa, fd(r.data), r.km_saida, r.km_chegada, r.hora_saida, r.hora_chegada, r.origem_destino, r.motorista, r.visto ? 'OK' : '', r.finalidade, r.usuario_texto, r.km_chegada - r.km_saida, PROP[tipoProp(v)], contaReemb(r) ? nf(reembolso(r.km_chegada - r.km_saida), 2) : '']); });
   R.push([], ['Abastecimentos'], ['Veículo', 'Placa', 'Data', 'Hora', 'KM', 'Posto', 'Combustível', 'Litros', 'R$/litro', 'Total', 'Obs.', 'Modalidade', 'Propriedade']);
   A.forEach(a => { const v = DB.veh(a.vehicle_id); R.push([v.nome, v.placa, fd(a.data), a.hora, a.km ?? '', a.posto, a.combustivel, a.litros, a.preco_litro, a.total, a.obs, a.modalidade === 'req' ? 'Requisição de combustível Masters' : a.modalidade === 'func' ? 'Abastecimento pago pelo Funcionário' : 'Avulso', PROP[tipoProp(v)]]); });
-  dl(new Blob(['﻿' + R.map(l => l.map(q).join(';')).join('\r\n')], { type: 'text/csv' }), S.rel.ciclo ? `diario-bordo-desde-ultimo-abastecimento-${today()}.csv` : `diario-bordo-${S.rel.ini}-a-${S.rel.fim}.csv`);
+  dl(new Blob(['﻿' + R.map(l => l.map(q).join(';')).join('\r\n')], { type: 'text/csv' }), modoReemb() ? `diario-bordo-reembolso-${today()}.csv` : S.rel.ciclo ? `diario-bordo-desde-ultimo-abastecimento-${today()}.csv` : `diario-bordo-${S.rel.ini}-a-${S.rel.fim}.csv`);
 }
 
 /* ───────────── 6. Usuários ───────────── */

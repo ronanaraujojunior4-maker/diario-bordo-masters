@@ -12,20 +12,25 @@
   let sb = null, since = null, lastKmView = new Map(), carregadoEm = 0;
   const loadScript = src => new Promise((ok, err) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => err(Error('Não foi possível carregar a biblioteca do Supabase. Verifique a conexão.')); document.head.append(s); });
   const must = ({ data, error }) => { if (error) throw Error(traduz(error.message)); return data; };
-  const traduz = m => /duplicate key.*vehicle_usage_um_ativo/.test(m) ? 'Este veículo já está em uso por outra pessoa.' : /vehicle_usage_um_por_usuario/.test(m) ? 'Você já está com um veículo. Libere-o antes de assumir outro.' : /placa_norm/.test(m) ? 'Já existe um veículo com esta placa.' : /row-level security/.test(m) ? 'Operação não permitida para o seu perfil.' : /tipo_propriedade/.test(m) ? 'Falta aplicar a atualização 010 no banco (tipo de propriedade).' : /Invalid login/.test(m) ? 'Usuário ou senha incorretos.' : m;
+  const traduz = m => /duplicate key.*vehicle_usage_um_ativo/.test(m) ? 'Este veículo já está em uso por outra pessoa.' : /vehicle_usage_um_por_usuario/.test(m) ? 'Você já está com um veículo. Libere-o antes de assumir outro.' : /reimbursement_items_uma_vez/.test(m) ? 'Há viagem já enviada para reembolso. Atualize e tente de novo.' : /placa_norm/.test(m) ? 'Já existe um veículo com esta placa.' : /row-level security/.test(m) ? 'Operação não permitida para o seu perfil.' : /tipo_propriedade/.test(m) ? 'Falta aplicar a atualização 010 no banco (tipo de propriedade).' : /Invalid login/.test(m) ? 'Usuário ou senha incorretos.' : m;
   async function all(q) { const out = []; for (let i = 0; ; i += PAGE) { const d = must(await q().range(i, i + PAGE - 1)); out.push(...d); if (d.length < PAGE) return out; } }
   const emailDe = u => /@/.test(u) ? u.trim().toLowerCase() : `${npl(u).toLowerCase()}@${CFG.loginDomain || 'diario.masters'}`;
   const resumo = d => { if (!d) return ''; const x = d.depois || d.antes || {}, a = d.antes?.tipo_propriedade, n = d.depois?.tipo_propriedade; return (a && n && a !== n ? `Tipo de propriedade: ${PROP[a]} → ${PROP[n]} · ` : '') + Object.entries(x).filter(([k, v]) => v != null && v !== '' && !/^(id|criado_em|user_id|vehicle_id|placa_norm)$/.test(k)).slice(0, 6).map(([k, v]) => `${k}: ${v}`).join(' · '); };
 
   async function carregar(desde) {
-    const [profiles, vehicles, auths, lk, lf] = await Promise.all([
+    const [profiles, vehicles, auths, lk, lf, rp, re, ri] = await Promise.all([
       all(() => sb.from('profiles').select('id,usuario,nome,papel,ativo,excluido_em,opera_veiculos').order('nome')),
       all(() => sb.from('vehicles').select('*').order('nome')),
       all(() => sb.from('vehicle_authorizations').select('vehicle_id,user_id')),
       all(() => sb.from('vehicle_last_km').select('vehicle_id,ultima_km')),
       all(() => sb.from('vehicle_last_fueling').select('vehicle_id,data')),
+      all(() => sb.from('vehicle_reimbursement_pending').select('vehicle_id,desde')),
+      all(() => sb.from('reimbursements').select('*').order('criado_em', { ascending: false })),
+      all(() => sb.from('reimbursement_items').select('reimbursement_id,trip_id').eq('ativo', true).order('trip_id')),
     ]);
     lf.forEach(f => { if (f.data < desde) desde = f.data; }); // o ciclo de cada veículo começa no seu último abastecimento, mesmo que antigo
+    rp.forEach(p => { if (p.desde < desde) desde = p.desde; }); // viagens ainda não reembolsadas entram mesmo se antigas
+    const itens = new Map(re.map(e => [e.id, []])); ri.forEach(i => itens.get(i.reimbursement_id)?.push(i.trip_id));
     const [usage, trips, fuelings, audit, acessos, codigos] = await Promise.all([
       all(() => sb.from('vehicle_usage').select('*').or(`status.eq.ativa,inicio.gte.${desde}`).order('inicio', { ascending: false })),
       all(() => sb.from('trips').select('*').is('excluido_em', null).gte('data', desde).order('data', { ascending: false })),
@@ -39,6 +44,7 @@
       versao: 1, users: profiles,
       vehicles: vehicles.map(v => ({ ...v, responsavel: v.responsavel_padrao, autorizados: auths.filter(a => a.vehicle_id === v.id).map(a => a.user_id) })),
       usage, trips, fuelings, acessos, codigos,
+      reembolsos: re.map(e => ({ ...e, trip_ids: itens.get(e.id) })),
       audit: audit.map(a => ({ id: a.id, em: a.em, user_id: a.user_id, acao: `${a.acao}_${a.entidade}`, entidade: a.entidade, entidade_id: a.entidade_id, detalhes: resumo(a.detalhes) })),
     };
   }
@@ -116,6 +122,8 @@
       DB.editTrip = (id, p) => upd('trips', id, p, 'Você só pode editar os seus próprios registros.');
       DB.editFuel = (id, p) => upd('fuelings', id, p, 'Você só pode editar os seus próprios registros.');
       DB.delTrip = (id, m) => upd('trips', id, { excluido_em: new Date().toISOString(), motivo_exclusao: m || null }, 'Você só pode excluir os seus próprios registros.');
+      DB.enviarReembolso = async (vid, T) => { const id = uid(); must(await sb.rpc('enviar_reembolso', { p_id: id, p_vehicle: vid, p_trips: T.map(t => t.id), p_valor_km: VALOR_KM })); await recarregar(); return id; };
+      DB.desfazerReembolso = async id => { must(await sb.rpc('desfazer_reembolso', { p_id: id })); await recarregar(); };
       DB.delFuel = (id, m) => upd('fuelings', id, { excluido_em: new Date().toISOString(), motivo_exclusao: m || null }, 'Você só pode excluir os seus próprios registros.');
       DB.delVehicle = (id, m) => upd('vehicles', id, { excluido_em: new Date().toISOString(), motivo_exclusao: m }, 'Operação não permitida para o seu perfil.');
       DB.delUser = async (id, m) => { await CLOUD.fn({ acao: 'excluir_usuario', id, motivo: m }); await recarregar(); };
