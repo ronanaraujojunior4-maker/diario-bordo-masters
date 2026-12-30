@@ -31,7 +31,7 @@ Bibliotecas por CDN: Chart.js 4.4.1, SheetJS 0.18.5, JSZip 3.10.1 e supabase-js 
 ## Regras implementadas
 - Tipo de propriedade do veículo (`vehicles.tipo_propriedade`, migration 010; só administradores alteram, com auditoria):
   - **Empresa** (padrão): sequência de km obrigatória. Saída abaixo da última km é recusada (tela e banco); acima pede confirmação e fica como "KM divergente". Abastecimento com km fora da sequência das viagens também é sinalizado.
-  - **Particular**: cada viagem vale por si (chegada nunca menor que saída). Sem exigência de sequência, sem alertas de divergência e fora do consumo médio. Relatórios têm filtro "Propriedade" e a aba "Reembolso (particulares)".
+  - **Particular**: cada viagem vale por si (chegada nunca menor que saída). Sem exigência de sequência, sem alertas de divergência e fora do consumo médio. Relatórios têm filtro "Propriedade" e a aba "Reembolso (particulares)": km × R$ 1,10 (`reembolsoPorKm` em `config.js`; mudar o valor recalcula também períodos passados).
   - A classificação vale para todo o histórico do veículo e não altera nenhum registro.
 
 - Perfis: MASTERS é administrador exclusivamente administrativo (nunca assume, reserva ou é responsável por veículo; garantido no banco). RONAN é administrador e também operacional (`profiles.opera_veiculos = true`): assume e libera o veículo sob sua responsabilidade e registra, edita e exclui as próprias viagens e abastecimentos. A regra fica em `pode_operar()` (RLS, `assumir_veiculo` e gatilho de responsável); o campo é por usuário, em Usuários → "Também opera veículos". O banco impede remover o último administrador ativo.

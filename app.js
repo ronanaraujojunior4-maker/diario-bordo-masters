@@ -99,6 +99,8 @@ function seedDemo() {
 const PROP = { empresa: 'Empresa', particular: 'Particular' };
 const tipoProp = v => v?.tipo_propriedade === 'particular' ? 'particular' : 'empresa';
 const particular = v => tipoProp(v) === 'particular';
+const VALOR_KM = Number(window.DIARIO_CONFIG?.reembolsoPorKm) || 1.10; // R$ por km rodado em veículo particular (config.js)
+const reembolso = km => Math.round(km * VALOR_KM * 100) / 100;
 
 /* ───────────── Camada de dados (demo) ───────────── */
 const DB = {
@@ -249,7 +251,7 @@ const DB = {
 
 /* ───────────── Estado e sessão ───────────── */
 const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '', prop: '' }, importPreview: null, cadTab: 'veiculos' };
-const APP_VERSAO = '20261230-1200';
+const APP_VERSAO = '20261230-1300';
 const isAdmin = () => S.user?.papel === 'admin';
 const podeOperar = () => !!S.user && (S.user.papel !== 'admin' || !!S.user.opera_veiculos); // funcionário ou administrador que também opera (RONAN)
 const operador = u => u && u.ativo !== false && !u.excluido_em && (u.papel !== 'admin' || u.opera_veiculos); // pode ser responsável/autorizado
@@ -389,7 +391,7 @@ function renderShell() {
       <div class="grp">Operação</div>${main.map(navItem).join('')}
       ${isAdmin() ? `<div class="grp">Administração</div>${adm.map(navItem).join('')}` : ''}
       <div class="foot">
-        <div class="ver muted">Versão 20261230-1200</div>
+        <div class="ver muted">Versão 20261230-1300</div>
         <div class="me"><span class="avatar">${esc(S.user.nome.split(' ').map(p => p[0]).slice(0, 2).join(''))}</span><span class="who"><b>${esc(S.user.nome)}</b><span>${isAdmin() ? (podeOperar() ? 'Administrador e operacional' : 'Administrador') : 'Funcionário'} · ${esc(S.user.usuario)}</span></span></div>
         ${window.CLOUD ? `<button class="lnk" id="mypass" title="Alterar minha senha">${ico('key')}<span class="lbl">Alterar minha senha</span></button>` : ''}
         <button class="lnk" id="collapse" title="Recolher menu">${ico('panel')}<span class="lbl">Recolher menu</span></button>
@@ -891,7 +893,7 @@ function rRelatorios() {
   if (S.relTab === 'abastecimentos') body = table([{ h: 'Data', f: a => fd(a.data) }, { h: 'Veículo', f: a => vehNome(DB.veh(a.vehicle_id)) }, { h: 'Propriedade', f: a => pillProp(DB.veh(a.vehicle_id)) }, { h: 'KM', n: 1, f: a => a.km != null ? nf(a.km) : '—' }, { h: 'Posto', f: a => esc(a.posto) }, { h: 'Modalidade', f: a => esc(MOD[a.modalidade]) }, { h: 'Litros', n: 1, f: a => nf(a.litros, 2) }, { h: 'Total', n: 1, f: a => brl(a.total) }], A);
   if (S.relTab === 'frota') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Propriedade', f: r => pillProp(r.v) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias em uso', n: 1, f: r => r.dias }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Litros', n: 1, f: r => nf(r.l, 1) }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }, { h: 'Km/L (estim.)', n: 1, f: r => r.kml ? nf(r.kml, 1) : '—' }, { h: 'Última km', n: 1, f: r => nf(DB.lastKm(r.v.id).km) }], frota);
   if (S.relTab === 'usuarios') body = table([{ h: 'Funcionário', f: r => esc(r.u.nome) }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Km rodados', n: 1, f: r => nf(r.km) }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Gasto', n: 1, f: r => brl(r.tot) }], porU);
-  if (S.relTab === 'reembolso') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Registrado por', f: r => esc(r.u?.nome || 'Importação') }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias', n: 1, f: r => r.dias }, { h: 'Km a serviço', n: 1, f: r => `<b class="mono">${nf(r.km)}</b>` }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Total abastecido', n: 1, f: r => brl(r.tot) }, { h: 'Pago pelo funcionário', n: 1, f: r => brl(r.pago) }], reemb, 'Nenhum registro de veículo particular no período.') + '<p class="muted" style="font-size:12px;margin:10px 0 0">Km a serviço = soma de (km de chegada − km de saída) de cada viagem; o uso particular entre viagens não entra. Para o comprovante viagem a viagem, filtre "Propriedade: Particular" e exporte em Excel, CSV ou PDF.</p>';
+  if (S.relTab === 'reembolso') body = table([{ h: 'Veículo', f: r => vehNome(r.v) }, { h: 'Registrado por', f: r => esc(r.u?.nome || 'Importação') }, { h: 'Viagens', n: 1, f: r => r.n }, { h: 'Dias', n: 1, f: r => r.dias }, { h: 'Km a serviço', n: 1, f: r => `<b class="mono">${nf(r.km)}</b>` }, { h: `Reembolso (${brl(VALOR_KM)}/km)`, n: 1, f: r => `<b class="mono">${brl(reembolso(r.km))}</b>` }, { h: 'Abastecimentos', n: 1, f: r => r.na }, { h: 'Total abastecido', n: 1, f: r => brl(r.tot) }, { h: 'Pago pelo funcionário', n: 1, f: r => brl(r.pago) }], reemb, 'Nenhum registro de veículo particular no período.') + (reemb.length ? `<div class="msg info" style="margin-top:10px"><span>Total a reembolsar por km: <b>${nf(reemb.reduce((s, r) => s + r.km, 0))} km × ${brl(VALOR_KM)} = ${brl(reembolso(reemb.reduce((s, r) => s + r.km, 0)))}</b></span></div>` : '') + '<p class="muted" style="font-size:12px;margin:10px 0 0">O reembolso considera só os km; abastecimentos aparecem para conferência e não são somados. Km a serviço = soma de (km de chegada − km de saída) de cada viagem; o uso particular entre viagens não entra. Para o comprovante viagem a viagem, filtre "Propriedade: Particular" e exporte em Excel, CSV ou PDF.</p>';
   afterRender.relatorios = () => {
     ['ini', 'fim', 'vid', 'uid', 'prop'].forEach(k => { const el = $('#r-' + k); if (el) el.onchange = async () => { S.rel[k] = el.value; if (k === 'ini' || k === 'fim') S.rel.ciclo = false; if (k === 'ini' && window.CLOUD) await CLOUD.ensureSince(el.value).catch(x => toast(x.message)); route(); }; });
     $$('[data-rt]').forEach(b => b.onclick = () => { S.relTab = b.dataset.rt; route(); });
@@ -938,14 +940,14 @@ function exportPdfComprovante() {
     pg.push(`<section class="cp"><table><thead><tr><th colspan="10" class="tp">${cab}<p class="ci">${info}</p></th></tr>
       <tr class="hd"><th>DATA</th><th>SAÍDA</th><th>CHEGADA</th><th>KM SAÍDA</th><th>KM CHEGADA</th><th>KM PERCORRIDO</th><th>ORIGEM / DESTINO</th><th>MOTORISTA / REGISTRADO POR</th><th>FINALIDADE</th><th>OBSERVAÇÃO</th></tr></thead>
       <tbody>${lin || '<tr><td colspan="10" class="cv">Nenhuma viagem registrada após o último abastecimento.</td></tr>'}
-      <tr class="ft"><td colspan="10">${b('Total de viagens desde o abastecimento', c.T.length)} &nbsp; ${b('Total de KM percorridos', c.km + ' km')}</td></tr>
+      <tr class="ft"><td colspan="10">${b('Total de viagens desde o abastecimento', c.T.length)} &nbsp; ${b('Total de KM percorridos', c.km + ' km')}${particular(v) ? ` &nbsp; ${b('Reembolso', `${c.km} km × ${brl(VALOR_KM)} = ${brl(reembolso(c.km))}`)}` : ''}</td></tr>
       <tr class="ft"><td colspan="10">${b('Última utilização registrada', c.ult ? `${fd(c.ult.data)} — KM ${c.ult.km_chegada}` : 'nenhuma viagem após o abastecimento')}</td></tr>
       <tr class="ft as"><td colspan="10">Responsável pelo veículo: ______________________________ &nbsp; Visto / liberação: ______________________________</td></tr></tbody></table></section>`);
   }
   if (!pg.length) return toast('Nenhum veículo para exportar.');
   imprimePdf(pg.join(''), 'comp');
 }
-const obsExport = v => [particular(v) ? 'Veículo particular a serviço da Masters (reembolso de quilometragem).' : '', v.obs].filter(Boolean).join(' '); // modelo oficial não tem campo próprio
+const obsExport = (v, km) => [particular(v) ? `Veículo particular a serviço da Masters. Reembolso desta folha: ${km} km × ${brl(VALOR_KM)} = ${brl(reembolso(km))}.` : '', v.obs].filter(Boolean).join(' '); // modelo oficial não tem campo próprio
 function exportPdfModelo() {
   const { T, A } = relData(), W = [11.66, 14, 17.66, 11.66, 14, 42, 19.83, 12.66, 34.83, 23.33], tw = W.reduce((s, x) => s + x, 0), pages = [];
   const H = ['DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA<br>(legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'ABASTECIMENTO'];
@@ -964,7 +966,7 @@ function exportPdfModelo() {
         <tr class="h2"><td colspan="2">Veículo: ${esc(v.nome.toUpperCase())}</td><td>Placa: ${esc(v.placa)}</td><td colspan="2"></td><td class="f">Km Final: ${lk ?? ''}</td><td colspan="2">Data Início:  ${fd(pv.ini)}</td><td>Data Final: ${fd(pv.fim)}</td><td class="r">Data Troca Óleo:${v.data_troca_oleo ? ' ' + fd(v.data_troca_oleo) : ''}</td></tr>
         <tr class="h3">${H.map(h => `<td>${h}</td>`).join('')}</tr>${rows.join('')}
         <tr class="d"><td></td><td>Total</td><td>${soma}</td>${'<td></td>'.repeat(7)}</tr>
-        <tr class="h4"><td colspan="10">Observações:${obsExport(v) ? ' ' + esc(obsExport(v)) : ''}</td></tr></table></div>`);
+        <tr class="h4"><td colspan="10">Observações:${obsExport(v, soma) ? ' ' + esc(obsExport(v, soma)) : ''}</td></tr></table></div>`);
     }
   }
   if (!pages.length) return toast('Nenhum registro no período para exportar.');
@@ -1003,7 +1005,7 @@ async function exportXlsx() {
             [['D', r.hora_saida], ['E', r.hora_chegada], ['F', r.origem_destino], ['G', r.motorista], ['H', r.visto ? 'OK' : ''], ['I', r.finalidade]].forEach(([c, val]) => { if (val) x = putCell(x, c + n, val); }); }
           if (o.f.length) x = putCell(x, 'J' + n, o.f.map(linhaAb).join('\n'));
         });
-        if (obsExport(v)) x = putCell(x, 'A24', 'Observações: ' + obsExport(v));
+        if (obsExport(v, soma)) x = putCell(x, 'A24', 'Observações: ' + obsExport(v, soma));
         x = x.replace('<f>SUM(C4:C22)</f><v>0</v>', `<v>${soma}</v>`); // Total = km rodados no bloco (não a soma das km de chegada)
         z.file('xl/worksheets/sheet1.xml', x);
         out.push([`diario-bordo-${S.rel.ciclo ? 'desde-ultimo-abastecimento-' + pv.ini + '_' + pv.fim : S.rel.ini + '_' + S.rel.fim}-${v.placa.replace(/\W/g, '')}${partes > 1 ? '-parte' + (p + 1) : ''}.xlsx`, await z.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })]);
@@ -1017,8 +1019,8 @@ async function exportXlsx() {
 }
 function exportCsv() { // mesmo layout do "Exportar CSV" do sistema anterior (reimportável); PROPRIEDADE vai no fim para não deslocar as colunas antigas
   const { T, A } = relData(), q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const R = [['Veículo', 'Placa', 'DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA (legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'USUÁRIO', 'KM RODADO', 'PROPRIEDADE']];
-  T.forEach(r => { const v = DB.veh(r.vehicle_id); R.push([v.nome, v.placa, fd(r.data), r.km_saida, r.km_chegada, r.hora_saida, r.hora_chegada, r.origem_destino, r.motorista, r.visto ? 'OK' : '', r.finalidade, r.usuario_texto, r.km_chegada - r.km_saida, PROP[tipoProp(v)]]); });
+  const R = [['Veículo', 'Placa', 'DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA (legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'USUÁRIO', 'KM RODADO', 'PROPRIEDADE', 'REEMBOLSO (R$)']];
+  T.forEach(r => { const v = DB.veh(r.vehicle_id); R.push([v.nome, v.placa, fd(r.data), r.km_saida, r.km_chegada, r.hora_saida, r.hora_chegada, r.origem_destino, r.motorista, r.visto ? 'OK' : '', r.finalidade, r.usuario_texto, r.km_chegada - r.km_saida, PROP[tipoProp(v)], particular(v) ? nf(reembolso(r.km_chegada - r.km_saida), 2) : '']); });
   R.push([], ['Abastecimentos'], ['Veículo', 'Placa', 'Data', 'Hora', 'KM', 'Posto', 'Combustível', 'Litros', 'R$/litro', 'Total', 'Obs.', 'Modalidade', 'Propriedade']);
   A.forEach(a => { const v = DB.veh(a.vehicle_id); R.push([v.nome, v.placa, fd(a.data), a.hora, a.km ?? '', a.posto, a.combustivel, a.litros, a.preco_litro, a.total, a.obs, a.modalidade === 'req' ? 'Requisição de combustível Masters' : a.modalidade === 'func' ? 'Abastecimento pago pelo Funcionário' : 'Avulso', PROP[tipoProp(v)]]); });
   dl(new Blob(['﻿' + R.map(l => l.map(q).join(';')).join('\r\n')], { type: 'text/csv' }), S.rel.ciclo ? `diario-bordo-desde-ultimo-abastecimento-${today()}.csv` : `diario-bordo-${S.rel.ini}-a-${S.rel.fim}.csv`);
