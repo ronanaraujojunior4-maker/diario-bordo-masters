@@ -271,7 +271,7 @@ const DB = {
 
 /* ───────────── Estado e sessão ───────────── */
 const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '', prop: '', reemb: null, envios: null }, importPreview: null, cadTab: 'veiculos' };
-const APP_VERSAO = '20261230-1700';
+const APP_VERSAO = '20261230-1910';
 const isAdmin = () => S.user?.papel === 'admin';
 const podeOperar = () => !!S.user && (S.user.papel !== 'admin' || !!S.user.opera_veiculos); // funcionário ou administrador que também opera (RONAN)
 const operador = u => u && u.ativo !== false && !u.excluido_em && (u.papel !== 'admin' || u.opera_veiculos); // pode ser responsável/autorizado
@@ -411,7 +411,7 @@ function renderShell() {
       <div class="grp">Operação</div>${main.map(navItem).join('')}
       ${isAdmin() ? `<div class="grp">Administração</div>${adm.map(navItem).join('')}` : ''}
       <div class="foot">
-        <div class="ver muted">Versão 20261230-1700</div>
+        <div class="ver muted">Versão 20261230-1910</div>
         <div class="me"><span class="avatar">${esc(S.user.nome.split(' ').map(p => p[0]).slice(0, 2).join(''))}</span><span class="who"><b>${esc(S.user.nome)}</b><span>${isAdmin() ? (podeOperar() ? 'Administrador e operacional' : 'Administrador') : 'Funcionário'} · ${esc(S.user.usuario)}</span></span></div>
         ${window.CLOUD ? `<button class="lnk" id="mypass" title="Alterar minha senha">${ico('key')}<span class="lbl">Alterar minha senha</span></button>` : ''}
         <button class="lnk" id="collapse" title="Recolher menu">${ico('panel')}<span class="lbl">Recolher menu</span></button>
@@ -960,7 +960,8 @@ function rRelatorios() {
   </header></section>`;
 }
 // Ao baixar PDF/Excel com viagens pendentes, o administrador escolhe: só conferência (nada muda) ou enviar para reembolso (o relatório vira o marco).
-function baixarRel(exportar) {
+async function baixarRel(exportar) {
+  const nv = await versaoNova(); if (nv && recarrega(nv)) return;
   const P = relData().T.filter(t => DB.pendente(t)); if (!isAdmin() || !P.length) return exportar();
   const G = [...new Set(P.map(t => t.vehicle_id))].map(id => ({ v: DB.veh(id), T: P.filter(t => t.vehicle_id === id) }));
   dialog(`<div class="dh"><h2>Este relatório é para quê?</h2></div><div class="dialog-body">${G.map(g => `<p style="margin:0">${vehNome(g.v)}: ${g.T.length} ${g.T.length > 1 ? 'viagens' : 'viagem'}, ${nf(kmDe(g.T))} km, <b>${brl(reembolso(kmDe(g.T)))}</b></p>`).join('')}
@@ -1394,6 +1395,24 @@ function rAuditoria() {
   ${table([{ h: 'Quando', f: a => `<span class="mono">${fdt(a.em)}</span>` }, { h: 'Usuário', f: a => esc(DB.user(a.user_id)?.nome || a.user_id) }, { h: 'Ação', f: a => `<span class="pill ${/ADMIN|IMPORT/.test(a.acao) ? 'p-warn' : 'p-info'}">${esc(a.acao.replace(/_/g, ' ').toLowerCase())}</span>` }, { h: 'Detalhes', f: a => esc(a.detalhes) }], DB.d.audit.slice(0, 200))}
   <p class="muted" style="font-size:12px;margin:10px 0 0">Na versão oficial, a auditoria é gravada pelo próprio banco (gatilhos no Supabase), inclusive o estado antes e depois de cada alteração, e só o administrador pode consultá-la.</p></section>`;
 }
+
+/* ───────────── Atualização do app ───────────── */
+// Aba ou app instalado que fica aberto continua no código antigo. Compara com a versão publicada ao voltar para a tela, a cada 30 min e antes de exportar.
+async function versaoNova() {
+  if (inFrame) return null;
+  try { const r = await fetch('index.html', { cache: 'no-store' }), v = r.ok && (await r.text()).match(/app\.js\?v=([\d-]+)/)?.[1]; return v && v > APP_VERSAO ? v : null; } catch { return null; }
+}
+function recarrega(v) { // uma tentativa por versão, para nunca entrar em laço
+  try { if (sessionStorage.getItem('atualizou') === v) return false; sessionStorage.setItem('atualizou', v); } catch { return false; }
+  location.reload(); return true;
+}
+async function confereVersao() {
+  const v = await versaoNova(); if (!v) return;
+  if (['painel', 'relatorios'].includes(S.route) && !$('#dlg').open && recarrega(v)) return; // telas sem digitação: atualiza sozinho
+  if (!$('#nova-v')) { const b = document.createElement('button'); b.id = 'nova-v'; b.className = 'toast'; b.style.cssText = 'border:0;font:inherit;text-align:left;cursor:pointer'; b.textContent = 'Há uma versão nova do app. Toque para atualizar.'; b.onclick = () => location.reload(); $('#toast').append(b); }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') confereVersao(); });
+setInterval(() => { if (document.visibilityState === 'visible') confereVersao(); }, 18e5);
 
 /* ───────────── Início ───────────── */
 if ('serviceWorker' in navigator && location.protocol === 'https:' && window.top === window) navigator.serviceWorker.register('sw.js').catch(() => { });
