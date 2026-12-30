@@ -271,7 +271,7 @@ const DB = {
 
 /* ───────────── Estado e sessão ───────────── */
 const S = { user: null, route: 'painel', charts: [], regFilter: '', relTab: 'viagens', rel: { ini: isoDay(addDays(new Date(), -29)), fim: today(), vid: '', uid: '', prop: '', reemb: null, envios: null }, importPreview: null, cadTab: 'veiculos' };
-const APP_VERSAO = '20261230-1600';
+const APP_VERSAO = '20261230-1700';
 const isAdmin = () => S.user?.papel === 'admin';
 const podeOperar = () => !!S.user && (S.user.papel !== 'admin' || !!S.user.opera_veiculos); // funcionário ou administrador que também opera (RONAN)
 const operador = u => u && u.ativo !== false && !u.excluido_em && (u.papel !== 'admin' || u.opera_veiculos); // pode ser responsável/autorizado
@@ -411,7 +411,7 @@ function renderShell() {
       <div class="grp">Operação</div>${main.map(navItem).join('')}
       ${isAdmin() ? `<div class="grp">Administração</div>${adm.map(navItem).join('')}` : ''}
       <div class="foot">
-        <div class="ver muted">Versão 20261230-1600</div>
+        <div class="ver muted">Versão 20261230-1700</div>
         <div class="me"><span class="avatar">${esc(S.user.nome.split(' ').map(p => p[0]).slice(0, 2).join(''))}</span><span class="who"><b>${esc(S.user.nome)}</b><span>${isAdmin() ? (podeOperar() ? 'Administrador e operacional' : 'Administrador') : 'Funcionário'} · ${esc(S.user.usuario)}</span></span></div>
         ${window.CLOUD ? `<button class="lnk" id="mypass" title="Alterar minha senha">${ico('key')}<span class="lbl">Alterar minha senha</span></button>` : ''}
         <button class="lnk" id="collapse" title="Recolher menu">${ico('panel')}<span class="lbl">Recolher menu</span></button>
@@ -959,8 +959,6 @@ function rRelatorios() {
   ${inFrame ? `<div class="msg info" style="flex:1">${ico('file')}<span>Exportação para Excel (no layout "Controle de Utilização Veículo"), CSV no formato do sistema anterior e PDF ficam disponíveis na versão publicada do sistema. Este visualizador de demonstração bloqueia downloads.</span></div>` : `<div class="bar"><button class="btn" id="x-xlsx">${ico('file')}Exportar Excel</button><button class="btn sec" id="x-csv">Exportar CSV</button><button class="btn sec" id="x-pdf">Exportar PDF</button></div>`}
   </header></section>`;
 }
-// PDF: relatório por marco (último abastecimento ou reembolso) = Comprovante. Por período: empresa = planilha oficial; particular = sempre Comprovante.
-const exportPdf = () => S.rel.ciclo || S.rel.envios || modoReemb() ? exportPdfComprovante() : exportPdfModelo();
 // Ao baixar PDF/Excel com viagens pendentes, o administrador escolhe: só conferência (nada muda) ou enviar para reembolso (o relatório vira o marco).
 function baixarRel(exportar) {
   const P = relData().T.filter(t => DB.pendente(t)); if (!isAdmin() || !P.length) return exportar();
@@ -992,69 +990,84 @@ function bindEnvios() {
   $$('[data-ep]').forEach(b => b.onclick = () => baixarEnvios([b.dataset.ep], exportPdf)); $$('[data-ex]').forEach(b => b.onclick = () => baixarEnvios([b.dataset.ex], exportXlsx));
   $$('[data-ed]').forEach(b => b.onclick = () => { const e = DB.envios().find(x => x.id === b.dataset.ed); dialog(`<div class="dh"><h2>Desfazer este envio?</h2></div><div class="dialog-body"><p style="margin:0">${vehNome(DB.veh(e.vehicle_id))}: ${e.viagens} viagens, ${brl(e.total)}. As viagens voltam a aparecer como pendentes no próximo relatório.</p></div><div class="dialog-foot"><button class="btn sec" id="c">Cancelar</button><button class="btn" id="o">Desfazer envio</button></div>`, d => { $('#c', d).onclick = closeDlg; $('#o', d).onclick = async () => { try { await DB.desfazerReembolso(e.id); closeDlg(); toast('Envio desfeito. As viagens estão pendentes de novo.'); route(); } catch (x) { closeDlg(); toast(x.message); } }; }); });
 }
-// PDF no mesmo layout da planilha oficial "Controle de Utilização Veículo" (assets/modelo-diario-de-bordo.xlsx):
-// mesmas linhas, colunas, larguras, textos, fontes e logotipo; uma folha A4 paisagem por veículo e bloco de 19 linhas, como no Excel.
-function imprimePdf(html, cls) { // monta as folhas em #pdfm e abre a impressão (Salvar como PDF)
-  let box = $('#pdfm'); if (!box) { box = document.createElement('div'); box.id = 'pdfm'; document.body.append(box); }
-  box.className = cls; box.innerHTML = html; document.body.classList.add('pdfm');
-  const fim = () => { document.body.classList.remove('pdfm'); box.innerHTML = ''; removeEventListener('afterprint', fim); };
-  addEventListener('afterprint', fim);
-  Promise.all([...box.querySelectorAll('img')].map(i => i.complete ? 0 : new Promise(r => { i.onload = i.onerror = r; }))).then(() => window.print());
+// PDF: todo relatório (por período, desde o último abastecimento ou desde o último reembolso) sai no "Comprovante de Utilização do Veículo".
+// O arquivo é gerado pronto, em A4 paisagem, sem a tela de impressão: assim a folha não depende da orientação escolhida no celular.
+async function exportPdf() {
+  const RB = !!S.rel.envios || modoReemb(), sec = secoesComprovante(RB ? 'reembolso' : S.rel.ciclo ? 'abastecimento' : 'periodo'); // lê os dados antes de qualquer espera
+  if (!sec.length) return toast(RB ? 'Nenhuma viagem pendente de reembolso.' : S.rel.ciclo ? 'Nenhum veículo para exportar.' : 'Nenhum registro no período para exportar.');
+  try { const d = await montaPdf(sec); dl(d.output('blob'), nomePdf(sec)); } catch (x) { console.error(x); toast('Não foi possível gerar o PDF. Verifique a conexão e tente de novo.'); }
 }
-// "Desde o último abastecimento": mesmo comprovante que o sistema anterior gerava (Comprovante de Utilização do Veículo), um por veículo.
-function exportPdfComprovante() {
-  const RB = !!S.rel.envios || modoReemb(), pg = secoesComprovante(RB ? 'reembolso' : 'abastecimento');
-  if (!pg.length) return toast(RB ? 'Nenhuma viagem pendente de reembolso.' : 'Nenhum veículo para exportar.');
-  imprimePdf(`<div class="comp">${pg.join('')}</div>`, '');
+const nomePdf = sec => { const P = sec.flatMap(s => [s.ini, s.fim]).filter(Boolean).sort(); return ['comprovante', sec.length === 1 ? sec[0].placa : 'veiculos', P.length ? `${P[0]}_${P[P.length - 1]}` : isoDay(new Date())].join('-').replace(/[^\w-]/g, '') + '.pdf'; };
+let _pdfLibs; // biblioteca, fontes e logotipo só são baixados na primeira exportação
+function pdfLibs() {
+  const js = s => new Promise((ok, no) => { const e = document.createElement('script'); e.src = s; e.onload = ok; e.onerror = () => no(new Error('Falha ao carregar ' + s)); document.head.append(e); });
+  const b64 = async u => { const r = await fetch(u); if (!r.ok) throw new Error('Falha ao carregar ' + u); const b = new Uint8Array(await r.arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(s); };
+  return _pdfLibs ||= (async () => {
+    const [light, regular, medium, logo] = await Promise.all([...['Roboto-Light.ttf', 'Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'logo.png'].map(f => b64('assets/pdf/' + f)), js('assets/pdf/jspdf.umd.min.js').then(() => js('assets/pdf/jspdf.plugin.autotable.min.js'))]);
+    return { light, regular, medium, logo };
+  })().catch(x => { _pdfLibs = null; throw x; });
 }
-function secoesComprovante(marco) { // marco: 'abastecimento' | 'reembolso' | 'periodo' (só particulares, no intervalo escolhido)
-  const em = new Date().toLocaleString('pt-BR'), b = (k, v) => `<b>${k}:</b> ${v}`, pg = [];
-  const RB = marco !== 'abastecimento', PR = marco === 'periodo', R = RB ? relData() : null;
-  const itens = RB ? relVeiculos().filter(v => S.rel.envios || particular(v)).map(v => { const T = R.T.filter(t => t.vehicle_id === v.id); return { v, T, km: kmDe(T), ult: T[T.length - 1] }; }).filter(c => c.T.length) : relCiclos();
-  for (const c of itens) {
-    const v = c.v, cab = `<div class="ch"><img src="assets/logo-masters.svg" alt="Master's Engenharia"><span>COMPROVANTE DE UTILIZAÇÃO DO VEÍCULO</span></div>`;
-    if (!RB && !c.ref) { pg.push(`<section class="cp">${cab}<p class="ci">${b('Veículo', esc(v.nome.toUpperCase()))} &nbsp; ${b('Placa', esc(v.placa))} &nbsp; ${b('Emitido em', em)}</p><p class="cv">Sem abastecimento registrado: dados insuficientes para gerar o ciclo.</p></section>`); continue; }
-    const r = c.ref, pr = RB ? '' : `${nf(r.litros, 2)} L / ${brl(r.total)}`;
-    const env = enviosRel().find(e => e.vehicle_id === v.id), ant = DB.envios().filter(e => e.vehicle_id === v.id && !e.desfeito_em && (!env || e.criado_em < env.criado_em)).sort((x, y) => y.criado_em.localeCompare(x.criado_em))[0], dia = e => fd(isoDay(new Date(e.criado_em)));
-    const info = RB ? [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Propriedade', 'Particular'), b('Último reembolso', ant ? dia(ant) : 'nenhum anterior'), b('Período', PR ? `${fd(S.rel.ini)} a ${fd(S.rel.fim)}` : `${fd(c.T[0].data)} a ${fd(c.ult.data)}`), env ? b('Enviado para reembolso em', dia(env)) : '', b('Emitido em', em)].filter(Boolean).join(' &nbsp; ') : [b('Veículo', esc(v.nome.toUpperCase())), b('Placa', esc(v.placa)), b('Propriedade', PROP[tipoProp(v)]), b('Último abastecimento', `${fd(r.data)} às ${esc(hhmm(r.hora))}`), b('KM no abastecimento', r.km != null ? r.km : 'não informada'), r.posto ? b('Posto', esc(r.posto)) : '', b('Litros / valor', pr), b('Emitido em', em)].filter(Boolean).join(' &nbsp; ');
-    const lin = c.T.map(t => `<tr><td>${fd(t.data)}</td><td>${esc(hhmm(t.hora_saida))}</td><td>${esc(hhmm(t.hora_chegada))}</td><td>${t.km_saida}</td><td>${t.km_chegada}</td><td>${t.km_chegada - t.km_saida}</td><td>${esc(t.origem_destino)}</td><td>${esc(t.motorista || '')}${t.usuario_texto || DB.user(t.user_id) ? ` <small>(reg.: ${esc(t.usuario_texto || DB.user(t.user_id)?.usuario || '')})</small>` : ''}</td><td>${esc(t.finalidade || '')}</td><td>${esc(t.obs || '')}</td></tr>`).join('');
-    pg.push(`<section class="cp"><table><thead><tr><th colspan="10" class="tp">${cab}<p class="ci">${info}</p></th></tr>
-      <tr class="hd"><th>DATA</th><th>SAÍDA</th><th>CHEGADA</th><th>KM SAÍDA</th><th>KM CHEGADA</th><th>KM PERCORRIDO</th><th>ORIGEM / DESTINO</th><th>MOTORISTA / REGISTRADO POR</th><th>FINALIDADE</th><th>OBSERVAÇÃO</th></tr></thead>
-      <tbody>${lin || '<tr><td colspan="10" class="cv">Nenhuma viagem registrada após o último abastecimento.</td></tr>'}
-      <tr class="ft"><td colspan="10">${b(PR ? 'Total de viagens no período' : `Total de viagens desde o ${marco}`, c.T.length)} &nbsp; ${b('Total de KM percorridos', c.km + ' km')}${RB || particular(v) ? ` &nbsp; ${b('Reembolso', txtReemb(v, c.T))}` : ''}</td></tr>
-      <tr class="ft"><td colspan="10">${b('Última utilização registrada', c.ult ? `${fd(c.ult.data)} — KM ${c.ult.km_chegada}` : 'nenhuma viagem após o abastecimento')}</td></tr>
-      <tr class="ft as"><td colspan="10">Responsável pelo veículo: ______________________________ &nbsp; Visto / liberação: ______________________________</td></tr></tbody></table></section>`);
-  }
-  return pg;
+const txtPdf = s => String(s ?? '').normalize('NFC').replace(/→/g, '-').replace(/[^\s\x20-\x7e\u00a0-\u017f\u2013\u2014\u2018-\u201d\u2022\u2026\u20ac]/g, '').replace(/\s+/g, ' ').trim(); // só caracteres que a fonte embutida tem
+async function montaPdf(sec) {
+  const L = await pdfLibs(), d = new jspdf.jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4', compress: true });
+  for (const f of ['light', 'regular', 'medium']) { d.addFileToVFS(f + '.ttf', L[f]); d.addFont(f + '.ttf', f, 'normal'); }
+  const M = 23, W = d.internal.pageSize.getWidth(), H = d.internal.pageSize.getHeight(), LW = W - 2 * M, FIM = H - 30, LH = 11.5;
+  // [['Rótulo', 'valor'], …] em linha corrida, rótulo em negrito, quebrando dentro da largura; devolve a altura usada
+  const rico = (pares, x, y, w, desenha) => {
+    let cx = x, cy = y; d.setFontSize(8.5); d.setTextColor(34);
+    pares.forEach(([k, v], i) => { const W2 = [...(k ? (txtPdf(k) + ':').split(' ').map(t => ['medium', t]) : []), ...txtPdf(v).split(' ').filter(Boolean).flatMap(t => { d.setFont('light'); return d.getTextWidth(t) > w ? d.splitTextToSize(t, w) : [t]; }).map(t => ['light', t])]; if (i) cx += 6;
+      for (const [f, t] of W2) { d.setFont(f); const tw = d.getTextWidth(t); if (cx > x && cx + tw > x + w) { cx = x; cy += LH; } if (desenha) d.text(t, cx, cy); cx += tw + 2.2; } });
+    return cy - y + LH;
+  };
+  sec.forEach((s, i) => {
+    if (i) d.addPage('a4', 'landscape');
+    const topo = M + 26 + 16, hInfo = rico(s.info, M, topo, LW, false), y0 = topo + hInfo;
+    const cab = () => { d.addImage(L.logo, 'PNG', M, M, 26 * 969.7 / 160, 26, 'logo', 'FAST'); d.setFont('regular'); d.setFontSize(14); d.setTextColor(59, 63, 143); d.text('COMPROVANTE DE UTILIZAÇÃO DO VEÍCULO', M + 26 * 969.7 / 160 + 10, M + 18); rico(s.info, M, topo, LW, true); };
+    let y = y0;
+    if (!s.linhas) cab();
+    else {
+      d.autoTable({
+        startY: y0, margin: { top: y0, left: M, right: M, bottom: H - FIM }, theme: 'grid', rowPageBreak: 'avoid', willDrawPage: cab,
+        head: [['DATA', 'SAÍDA', 'CHEGADA', 'KM SAÍDA', 'KM CHEGADA', 'KM PERCORRIDO', 'ORIGEM / DESTINO', 'MOTORISTA / REGISTRADO POR', 'FINALIDADE', 'OBSERVAÇÃO']],
+        body: s.linhas.length ? s.linhas.map(r => r.map(txtPdf)) : [[{ content: s.vazio, colSpan: 10, styles: { textColor: [170, 51, 51] } }]],
+        styles: { font: 'light', fontStyle: 'normal', fontSize: 8.5, textColor: 34, lineColor: [214, 215, 230], lineWidth: .5, cellPadding: { vertical: 5, horizontal: 5 }, valign: 'middle', overflow: 'linebreak' },
+        headStyles: { font: 'regular', fontStyle: 'normal', fontSize: 7.2, textColor: 130, fillColor: 255, lineWidth: { bottom: .5 }, valign: 'middle' },
+        columnStyles: { 0: { cellWidth: 56 }, 1: { cellWidth: 42 }, 2: { cellWidth: 50 }, 3: { cellWidth: 48 }, 4: { cellWidth: 54 }, 5: { cellWidth: 66 }, 7: { cellWidth: 120 }, 8: { cellWidth: 95 }, 9: { cellWidth: 85 } }
+      });
+      y = d.lastAutoTable.finalY;
+    }
+    const caixa = (pares, pad = 6) => { const h = rico(pares, 0, 0, LW - 12, false) - LH + 8.5 + 2 * pad; if (y + h > FIM) { d.addPage('a4', 'landscape'); cab(); y = y0; } d.setDrawColor(214, 215, 230); d.setLineWidth(.5); d.rect(M, y, LW, h); rico(pares, M + 6, y + pad + 7.5, LW - 12, true); y += h; };
+    if (!s.linhas) { d.setFont('light'); d.setFontSize(8.5); d.setTextColor(170, 51, 51); d.text(s.vazio, M, y + 10); }
+    s.rodape.forEach(p => caixa(p));
+    if (s.linhas) caixa([['', 'Responsável pelo veículo: ______________________________'], ['', 'Visto / liberação: ______________________________']], 14);
+  });
+  const n = d.getNumberOfPages(); for (let p = 1; p <= n; p++) { d.setPage(p); d.setFont('light'); d.setFontSize(8); d.setTextColor(119); d.text(`Página ${p} de ${n}`, W - M, H - 14, { align: 'right' }); }
+  return d;
+}
+// Conteúdo do comprovante, um por veículo. marco: 'abastecimento' | 'reembolso' (só particulares) | 'periodo' (todos, no intervalo escolhido)
+function secoesComprovante(marco) {
+  const em = new Date().toLocaleString('pt-BR'), RB = marco === 'reembolso', PR = marco === 'periodo', R = RB || PR ? relData() : null, dia = e => fd(isoDay(new Date(e.criado_em)));
+  const itens = R ? relVeiculos().filter(v => PR || S.rel.envios || particular(v)).map(v => { const T = R.T.filter(t => t.vehicle_id === v.id), A = PR ? R.A.filter(a => a.vehicle_id === v.id) : []; return { v, T, A, km: kmDe(T), ult: T[T.length - 1] }; }).filter(c => c.T.length || c.A.length) : relCiclos();
+  return itens.map(c => {
+    const v = c.v, p = particular(v), r = c.ref, id = [['Veículo', v.nome.toUpperCase()], ['Placa', v.placa]];
+    if (!R && !r) return { placa: v.placa, info: [...id, ['Emitido em', em]], linhas: null, vazio: 'Sem abastecimento registrado: dados insuficientes para gerar o ciclo.', rodape: [] };
+    const env = enviosRel().find(e => e.vehicle_id === v.id), ant = DB.envios().filter(e => e.vehicle_id === v.id && !e.desfeito_em && (!env || e.criado_em < env.criado_em)).sort((x, y) => y.criado_em.localeCompare(x.criado_em))[0];
+    const ini = PR ? S.rel.ini : RB ? c.T[0].data : r.data, fim = PR ? S.rel.fim : c.ult?.data || r.data, prop = ['Propriedade', PROP[tipoProp(v)]];
+    const info = R ? [...id, prop, p || RB ? ['Último reembolso', ant ? dia(ant) : 'nenhum anterior'] : 0, ['Período', `${fd(ini)} a ${fd(fim)}`], env ? ['Enviado para reembolso em', dia(env)] : 0, ['Emitido em', em]]
+      : [...id, prop, ['Último abastecimento', `${fd(r.data)} às ${hhmm(r.hora)}`], ['KM no abastecimento', r.km != null ? r.km : 'não informada'], r.posto ? ['Posto', r.posto] : 0, ['Litros / valor', `${nf(r.litros, 2)} L / ${brl(r.total)}`], ['Emitido em', em]];
+    return {
+      placa: v.placa, ini, fim, info: info.filter(Boolean), vazio: PR ? 'Nenhuma viagem registrada no período.' : 'Nenhuma viagem registrada após o último abastecimento.',
+      linhas: c.T.map(t => { const reg = t.usuario_texto || DB.user(t.user_id)?.usuario; return [fd(t.data), hhmm(t.hora_saida), hhmm(t.hora_chegada), t.km_saida, t.km_chegada, t.km_chegada - t.km_saida, t.origem_destino, (t.motorista || '') + (reg ? ` (reg.: ${reg})` : ''), t.finalidade, t.obs]; }),
+      rodape: [[[PR ? 'Total de viagens no período' : `Total de viagens desde o ${marco}`, c.T.length], ['Total de KM percorridos', c.km + ' km'], RB || p ? ['Reembolso', txtReemb(v, c.T)] : 0].filter(Boolean),
+        c.A?.length ? [['Abastecimentos no período', c.A.slice().sort((x, y) => (x.data + x.hora).localeCompare(y.data + y.hora)).map(a => linhaAb({ ...a, hora: hhmm(a.hora) }).replace(/\.$/, '')).join('; ')], ['Total', brl(c.A.reduce((s, a) => s + Number(a.total || 0), 0))]] : 0,
+        [['Última utilização registrada', c.ult ? `${fd(c.ult.data)} — KM ${c.ult.km_chegada}` : PR ? 'nenhuma viagem no período' : 'nenhuma viagem após o abastecimento']],
+        PR && v.obs ? [['Observações do veículo', v.obs]] : 0].filter(Boolean)
+    };
+  });
 }
 const kmFinal = (v, I) => (particular(v) && I.map(o => o.t).filter(Boolean).pop()?.km_chegada) || DB.lastKm(v.id).km; // particular: da última viagem do relatório
 const txtReemb = (v, T) => { const c = T.filter(contaReemb), f = T.length - c.length, km = kmDe(c), vk = valorRel(v); return `${km} km × ${brl(vk)} = ${brl(reembolso(km, vk))}${f ? ` (${f} já ${f > 1 ? 'enviadas' : 'enviada'}, fora do total)` : ''}`; };
 const obsExport = (v, L) => [particular(v) || S.rel.envios ? `Veículo particular a serviço da Masters. Reembolso desta folha: ${txtReemb(v, L.map(o => o.t).filter(Boolean))}.` : '', v.obs].filter(Boolean).join(' '); // modelo oficial não tem campo próprio
-function exportPdfModelo() {
-  const { T, A } = relData(), W = [11.66, 14, 17.66, 11.66, 14, 42, 19.83, 12.66, 34.83, 23.33], tw = W.reduce((s, x) => s + x, 0), pages = [];
-  const H = ['DATA', 'KM SAÍDA', 'KM CHEGADA', 'HORA SAÍDA', 'HORA CHEGADA', 'ORIGEM / DESTINO', 'NOME MOTORISTA<br>(legível)', 'VISTO MOTORISTA', 'FINALIDADE', 'ABASTECIMENTO'];
-  for (const v of relVeiculos().filter(v => !particular(v))) {
-    const I = itensExport(T.filter(x => x.vehicle_id === v.id), A.filter(x => x.vehicle_id === v.id)); if (!I.length) continue;
-    const pv = relPeriodo(v), lk = kmFinal(v, I), partes = Math.ceil(I.length / 19);
-    for (let p = 0; p < partes; p++) {
-      const L = I.slice(p * 19, p * 19 + 19); let soma = 0;
-      const rows = [...Array(19)].map((_, i) => {
-        const o = L[i]; if (!o) return '<tr class="d">' + '<td></td>'.repeat(10) + '</tr>';
-        const r = o.t; if (r) soma += r.km_chegada - r.km_saida;
-        return `<tr class="d"><td class="a">${r ? fd(r.data) : ''}</td><td>${r ? r.km_saida : ''}</td><td>${r ? r.km_chegada : ''}</td><td>${r ? esc(hhmm(r.hora_saida)) : ''}</td><td>${r ? esc(hhmm(r.hora_chegada)) : ''}</td><td>${r ? esc(r.origem_destino) : ''}</td><td class="l">${r ? esc(r.motorista) : ''}</td><td class="l">${r && r.visto ? 'OK' : ''}</td><td>${r ? esc(r.finalidade || '') : ''}</td><td class="l j">${o.f.map(x => esc(linhaAb(x))).join('<br>')}</td></tr>`;
-      });
-      pages.push(`<div class="pm"><table><colgroup>${W.map(w => `<col style="width:${(w / tw * 100).toFixed(2)}%">`).join('')}</colgroup>
-        <tr class="h1"><td colspan="9" class="t"><img src="assets/logo-modelo.png" alt="Master's Engenharia">Controle de Utilização Veículo</td><td class="r">KM Troca Óleo:${v.km_troca_oleo ? ' ' + v.km_troca_oleo : ''}</td></tr>
-        <tr class="h2"><td colspan="2">Veículo: ${esc(v.nome.toUpperCase())}</td><td>Placa: ${esc(v.placa)}</td><td colspan="2"></td><td class="f">Km Final: ${lk ?? ''}</td><td colspan="2">Data Início:  ${fd(pv.ini)}</td><td>Data Final: ${fd(pv.fim)}</td><td class="r">Data Troca Óleo:${v.data_troca_oleo ? ' ' + fd(v.data_troca_oleo) : ''}</td></tr>
-        <tr class="h3">${H.map(h => `<td>${h}</td>`).join('')}</tr>${rows.join('')}
-        <tr class="d"><td></td><td>Total</td><td>${soma}</td>${'<td></td>'.repeat(7)}</tr>
-        <tr class="h4"><td colspan="10">Observações:${obsExport(v, L) ? ' ' + esc(obsExport(v, L)) : ''}</td></tr></table></div>`);
-    }
-  }
-  const comp = secoesComprovante('periodo'); if (comp.length) pages.push(`<div class="comp">${comp.join('')}</div>`);
-  if (!pages.length) return toast('Nenhum registro no período para exportar.');
-  imprimePdf(pages.join(''), 'modelo');
-}
 function dl(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
 // Exportação no modelo original "Controle de Utilização Veículo" (assets/modelo-diario-de-bordo.xlsx):
 // a planilha-modelo é preenchida célula a célula, preservando formatação; 19 linhas (4 a 22) por arquivo, como no sistema anterior.
