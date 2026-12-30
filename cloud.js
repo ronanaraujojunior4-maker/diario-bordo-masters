@@ -12,15 +12,15 @@
   let sb = null, since = null, lastKmView = new Map(), carregadoEm = 0;
   const loadScript = src => new Promise((ok, err) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => err(Error('Não foi possível carregar a biblioteca do Supabase. Verifique a conexão.')); document.head.append(s); });
   const must = ({ data, error }) => { if (error) throw Error(traduz(error.message)); return data; };
-  const traduz = m => /duplicate key.*vehicle_usage_um_ativo/.test(m) ? 'Este veículo já está em uso por outra pessoa.' : /vehicle_usage_um_por_usuario/.test(m) ? 'Você já está com um veículo. Libere-o antes de assumir outro.' : /placa_norm/.test(m) ? 'Já existe um veículo com esta placa.' : /row-level security/.test(m) ? 'Operação não permitida para o seu perfil.' : /Invalid login/.test(m) ? 'Usuário ou senha incorretos.' : m;
+  const traduz = m => /duplicate key.*vehicle_usage_um_ativo/.test(m) ? 'Este veículo já está em uso por outra pessoa.' : /vehicle_usage_um_por_usuario/.test(m) ? 'Você já está com um veículo. Libere-o antes de assumir outro.' : /placa_norm/.test(m) ? 'Já existe um veículo com esta placa.' : /row-level security/.test(m) ? 'Operação não permitida para o seu perfil.' : /tipo_propriedade/.test(m) ? 'Falta aplicar a atualização 010 no banco (tipo de propriedade).' : /Invalid login/.test(m) ? 'Usuário ou senha incorretos.' : m;
   async function all(q) { const out = []; for (let i = 0; ; i += PAGE) { const d = must(await q().range(i, i + PAGE - 1)); out.push(...d); if (d.length < PAGE) return out; } }
   const emailDe = u => /@/.test(u) ? u.trim().toLowerCase() : `${npl(u).toLowerCase()}@${CFG.loginDomain || 'diario.masters'}`;
-  const resumo = d => { if (!d) return ''; const x = d.depois || d.antes || {}; return Object.entries(x).filter(([k, v]) => v != null && v !== '' && !/^(id|criado_em|user_id|vehicle_id|placa_norm)$/.test(k)).slice(0, 6).map(([k, v]) => `${k}: ${v}`).join(' · '); };
+  const resumo = d => { if (!d) return ''; const x = d.depois || d.antes || {}, a = d.antes?.tipo_propriedade, n = d.depois?.tipo_propriedade; return (a && n && a !== n ? `Tipo de propriedade: ${PROP[a]} → ${PROP[n]} · ` : '') + Object.entries(x).filter(([k, v]) => v != null && v !== '' && !/^(id|criado_em|user_id|vehicle_id|placa_norm)$/.test(k)).slice(0, 6).map(([k, v]) => `${k}: ${v}`).join(' · '); };
 
   async function carregar(desde) {
     const [profiles, vehicles, auths, lk, lf] = await Promise.all([
       all(() => sb.from('profiles').select('id,usuario,nome,papel,ativo,excluido_em,opera_veiculos').order('nome')),
-      all(() => sb.from('vehicles').select('id,nome,modelo,placa,responsavel_padrao,km_inicial,km_troca_oleo,data_troca_oleo,ativo,obs,excluido_em').order('nome')),
+      all(() => sb.from('vehicles').select('*').order('nome')),
       all(() => sb.from('vehicle_authorizations').select('vehicle_id,user_id')),
       all(() => sb.from('vehicle_last_km').select('vehicle_id,ultima_km')),
       all(() => sb.from('vehicle_last_fueling').select('vehicle_id,data')),
@@ -89,7 +89,7 @@
       DB.addTrip = t => ins('trips', { id: t.id, vehicle_id: t.vehicle_id, user_id: S.user.id, data: t.data, hora_saida: t.hora_saida || null, hora_chegada: t.hora_chegada || null, km_saida: t.km_saida, km_chegada: t.km_chegada, origem_destino: t.origem_destino, motorista: t.motorista, finalidade: t.finalidade || null, visto: t.visto, usuario_texto: t.usuario_texto, obs: t.obs || null, origem: 'app' });
       DB.addFuel = f => { const dup = DB.d.fuelings.find(x => x.vehicle_id === f.vehicle_id && x.data === f.data && x.hora.slice(0, 5) === f.hora && Math.abs(x.total - f.total) < .005); if (dup) throw Error('Já existe um abastecimento deste veículo com a mesma data, horário e valor. Registro não duplicado.'); const { criado_em, ...r } = f; return ins('fuelings', { ...r, user_id: S.user.id, origem: 'app' }); };
       DB.saveVehicle = async v => {
-        const row = { nome: v.nome, modelo: v.modelo || null, placa: v.placa, km_inicial: v.km_inicial || 0, km_troca_oleo: v.km_troca_oleo, responsavel_padrao: v.responsavel || null, ativo: v.ativo !== false };
+        const row = { nome: v.nome, modelo: v.modelo || null, placa: v.placa, tipo_propriedade: tipoProp(v), km_inicial: v.km_inicial || 0, km_troca_oleo: v.km_troca_oleo, responsavel_padrao: v.responsavel || null, ativo: v.ativo !== false };
         must(v.id ? await sb.from('vehicles').update(row).eq('id', v.id) : await sb.from('vehicles').insert(row)); await recarregar();
       };
       DB.alocar = async (vid, resp, aut) => {

@@ -21,7 +21,7 @@ Sistema novo e independente. Não usa o código, o Firebase nem a publicação d
 | `assets/` | Logotipo original da Masters e ícones |
 | `cloud.js`, `config.js` | Conexão com o Supabase (somente chave pública) |
 | `manifest.webmanifest`, `sw.js` | Instalação na tela inicial; o service worker nunca guarda dados do banco |
-| `supabase/migrations/` | 001 esquema/RLS/auditoria/última km; 002 permissões de gatilhos; 003 primeiro acesso; 004 importação só pelo administrador; 005 recuperação de acesso; 006 edição e exclusão lógica; 008 exclusão sem justificativa; 009 tanque cheio; 007 perfil híbrido, último abastecimento por veículo e códigos de recuperação |
+| `supabase/migrations/` | 001 esquema/RLS/auditoria/última km; 002 permissões de gatilhos; 003 primeiro acesso; 004 importação só pelo administrador; 005 recuperação de acesso; 006 edição e exclusão lógica; 008 exclusão sem justificativa; 009 tanque cheio; 010 tipo de propriedade do veículo; 007 perfil híbrido, último abastecimento por veículo e códigos de recuperação |
 | `supabase/manual/005b_ronan_admin.sql` | Trecho rodado manualmente no SQL Editor (vários administradores; RONAN administrador) |
 | `supabase/functions/usuarios` | Criação de usuários e redefinição de senha (chave secreta só no servidor) |
 | `supabase/teste_regras.sql` | Teste das regras (executado em Postgres local: todas passaram) |
@@ -29,6 +29,10 @@ Sistema novo e independente. Não usa o código, o Firebase nem a publicação d
 Bibliotecas por CDN: Chart.js 4.4.1, SheetJS 0.18.5, JSZip 3.10.1 e supabase-js 2.45.4.
 
 ## Regras implementadas
+- Tipo de propriedade do veículo (`vehicles.tipo_propriedade`, migration 010; só administradores alteram, com auditoria):
+  - **Empresa** (padrão): sequência de km obrigatória. Saída abaixo da última km é recusada (tela e banco); acima pede confirmação e fica como "KM divergente". Abastecimento com km fora da sequência das viagens também é sinalizado.
+  - **Particular**: cada viagem vale por si (chegada nunca menor que saída). Sem exigência de sequência, sem alertas de divergência e fora do consumo médio. Relatórios têm filtro "Propriedade" e a aba "Reembolso (particulares)": km × R$ 1,10 (`reembolsoPorKm` em `config.js`; mudar o valor recalcula também períodos passados).
+  - A classificação vale para todo o histórico do veículo e não altera nenhum registro.
 
 - Perfis: MASTERS é administrador exclusivamente administrativo (nunca assume, reserva ou é responsável por veículo; garantido no banco). RONAN é administrador e também operacional (`profiles.opera_veiculos = true`): assume e libera o veículo sob sua responsabilidade e registra, edita e exclui as próprias viagens e abastecimentos. A regra fica em `pode_operar()` (RLS, `assumir_veiculo` e gatilho de responsável); o campo é por usuário, em Usuários → "Também opera veículos". O banco impede remover o último administrador ativo.
 - Visão geral:
