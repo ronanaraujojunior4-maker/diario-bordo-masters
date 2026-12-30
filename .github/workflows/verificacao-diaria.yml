@@ -1,0 +1,27 @@
+# Verificação diária do Diário de Bordo: faz poucas consultas SOMENTE LEITURA ao Supabase, com a chave pública do app.
+# Objetivo: registrar atividade (o plano gratuito pausa projetos com pouco uso) e avisar por e-mail do GitHub se o banco sair do ar.
+name: Verificação diária do Supabase
+on:
+  schedule:
+    - cron: '17 10 * * *' # 06h17 em Manaus
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Consultar o banco
+        shell: bash
+        run: |
+          set -euo pipefail
+          c() { curl -fsS --retry 5 --retry-delay 20 --retry-all-errors --max-time 30 "$@"; }
+          cfg=$(c https://ronanaraujojunior4-maker.github.io/diario-bordo-masters/config.js)
+          url=$(grep -oE 'https://[a-z0-9]+\.supabase\.co' <<<"$cfg" | sed -n 1p)
+          key=$(grep -oE "supabaseAnonKey: *'[^']+'" <<<"$cfg" | cut -d"'" -f2)
+          for t in vehicles trips fuelings; do
+            c -o /dev/null -H "apikey: $key" "$url/rest/v1/$t?select=id&limit=1"
+            echo "$t: ok"
+          done
+          test "$(c -X POST -H "apikey: $key" -H 'Content-Type: application/json' -d '{}' "$url/rest/v1/rpc/tem_admin")" = true
+          echo "Supabase no ar."
